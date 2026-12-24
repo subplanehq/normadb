@@ -1,29 +1,20 @@
-/// The S3 client. It sends each request once and reports what is known about the outcome. Whether
-/// to try again is the caller's choice, because only the caller knows if a second try is safe.
 namespace norma.store
 
 pub struct S3Config {
-    /// Scheme, host and port, such as `http://127.0.0.1:9000`. Point it at the local TLS proxy
-    /// when the bucket is on another machine.
     pub endpoint: str,
     pub bucket: str,
     pub who: Credentials,
-    /// The region in the signature. `region` is a keyword in Blood.
+    /// `region` is a keyword in Blood.
     pub area: str = "us-east-1",
-    /// The bucket goes in the path. Otherwise it goes in front of the host name.
     pub path_style: bool = true,
     pub connect_ms: u64 = 2_000,
-    /// The limit for one whole request, body included.
     pub total_ms: u64 = 30_000,
-    /// The largest object that a read without a range accepts.
     pub max_whole: u64 = 67_108_864,
 }
 
-/// Room for headers of an error reply, or a listing, next to the bytes asked for.
 priv const SLACK: u64 = 8_388_608
 
-/// Whether `key` can name an object. HTTP libraries and proxies tidy up empty, `.` and `..`
-/// segments, which would send a request to another object.
+/// HTTP libraries and proxies tidy up empty, `.` and `..` segments, which would send a request to another object.
 pub fn key_ok(key: str) -> bool {
     if key.len() == 0 || key.len() > 1024 { return false }
     for i in 0..key.len() {
@@ -36,25 +27,21 @@ pub fn key_ok(key: str) -> bool {
     true
 }
 
-/// What a status other than success means for a request.
 pub fn status_error(status: u16, code: str) -> norma.core.StoreError {
     let detail: str = if code.len() > 0 { "$status $code" } else { "$status" }
     match status {
         404 => .Missing,
         412 => .Refused,
         401 | 403 => .Denied { detail },
-        // The server says that it lacks the feature.
         501 => .NotApplied { detail },
         408 | 409 | 425 | 429 => .Unknown { detail },
-        // S3 also uses 400 for a body that came too slowly.
         400 => if code == "RequestTimeout" { .Unknown { detail } } else { .NotApplied { detail } },
         _ => if status >= 300 && status < 500 { .NotApplied { detail } } else { .Unknown { detail } },
     }
 }
 
-/// A request that got no whole reply. Only errors found before anything is sent are certain. A
-/// failure to connect isn't: the HTTP client sends a `PUT` again when a reused connection turns out
-/// to be closed, so the error may belong to the second try.
+/// A failure to connect isn't certain: the HTTP client sends a `PUT` again when a reused connection turns out to
+/// be closed, so the error may belong to the second try.
 priv fn transport_error(e: http.ClientError) -> norma.core.StoreError {
     match e {
         .Request { kind, .. } => match kind {
@@ -65,7 +52,6 @@ priv fn transport_error(e: http.ClientError) -> norma.core.StoreError {
     }
 }
 
-/// One request to the bucket. `key` is empty for the bucket itself.
 priv struct Call {
     priv method: http.Method,
     priv key: str = "",
@@ -94,7 +80,6 @@ priv fn cond_headers(cond: norma.core.Cond) -> Vec<Pair> {
     }
 }
 
-/// Scheme and host of the endpoint, with the bucket where it belongs, and the start of the path.
 priv fn place(c: S3Config) -> (str, str, str) {
     let (scheme, host): (str, str) = if c.endpoint.starts_with("https://") {
         ("https://", c.endpoint[8..].clone())
@@ -108,7 +93,6 @@ priv fn place(c: S3Config) -> (str, str, str) {
     if c.path_style { (scheme, host, "/${c.bucket}") } else { (scheme, "${c.bucket}.$host", "") }
 }
 
-/// Builds the signed request.
 priv fn build(c: S3Config, move call: Call, time: str) -> http.ClientRequest fails { http.InvalidHeader } {
     let Call { method, key, query, headers, body, max_reply } = move call
     let (scheme, host, base): (str, str, str) = place(c)
@@ -138,7 +122,6 @@ priv fn stamp() -> str needs { norma.core.Timer } {
     std.time.format_civil(std.time.utc(std.time.Timestamp { ns: norma.core.Timer.wall_ns() }), "%Y%m%dT%H%M%SZ")
 }
 
-/// Sends `call` once. Any status comes back as a reply.
 priv fn send(c: S3Config, move call: Call) -> http.ClientResponse needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     if call.key.len() > 0 && !key_ok(call.key) { fail .NotApplied { detail: "bad key" } }
     let r: http.ClientRequest = try { build(c, move call, stamp())? } catch {
@@ -147,7 +130,6 @@ priv fn send(c: S3Config, move call: Call) -> http.ClientResponse needs { http.C
     try { http.Client.execute(r)? } catch { e => fail transport_error(e) }
 }
 
-/// Like [[send]], but only a status in 200 to 299 is a reply.
 priv fn send_ok(c: S3Config, move call: Call) -> http.ClientResponse needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let r: http.ClientResponse = send(c, move call)?
     if !r.is_ok() { fail status_error(r.status, error_code(r.body)) }
@@ -162,7 +144,6 @@ priv fn etag_of(r: http.ClientResponse) -> str fails { norma.core.StoreError } {
     tag
 }
 
-/// The start, end and total size in a header such as `bytes 0-9/100`. The end is one past the last.
 priv fn read_content_range(s: str) -> Option<(u64, u64, u64)> {
     if !s.starts_with("bytes ") { return .None }
     let rest: str = s[6..].clone()
@@ -183,7 +164,6 @@ priv fn get_object(c: S3Config, key: str, range: norma.core.ByteRange) -> norma.
     match range {
         .All => (),
         .From { start, len } => {
-            // HTTP has no way to ask for nothing.
             if len == 0 { return nothing_of(c, key)? }
             headers.push(pair("range", "bytes=$start-${start.saturating_add(len - 1)}"))
             max_reply = len.saturating_add(SLACK)
@@ -199,7 +179,6 @@ priv fn get_object(c: S3Config, key: str, range: norma.core.ByteRange) -> norma.
     if r.status != 200 && r.status != 206 { fail status_error(r.status, error_code(r.body)) }
     let etag: str = etag_of(r)?
     if r.status == 200 {
-        // Also the answer of a server that ignores ranges.
         let size: u64 = r.body.len()
         let (from, to): (u64, u64) = range_bounds(range, size)
         if from == 0 && to == size { return norma.core.Object { etag, body: r.body, size } }
@@ -213,7 +192,6 @@ priv fn get_object(c: S3Config, key: str, range: norma.core.ByteRange) -> norma.
     norma.core.Object { etag, body: r.body, size }
 }
 
-/// An existing object with none of its bytes.
 priv fn nothing_of(c: S3Config, key: str) -> norma.core.Object needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let m: norma.core.Meta = head_object(c, key)?
     norma.core.Object { etag: m.etag, body: [], size: m.size }
@@ -236,8 +214,8 @@ priv fn joined_etag(r: http.ClientResponse) -> str fails { norma.core.StoreError
     tag
 }
 
-/// Every S3-compatible system answers this one differently when there is no lock. Anything unclear
-/// is an error, never `false`.
+/// Every S3-compatible system answers this differently when there is no lock. Anything unclear is an error, never
+/// `false`.
 priv fn has_object_lock(c: S3Config) -> bool needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let r: http.ClientResponse = send(c, Call { method: .Get, query: [pair("object-lock", "")] })?
     let code: str = error_code(r.body)
@@ -245,11 +223,9 @@ priv fn has_object_lock(c: S3Config) -> bool needs { http.Client, norma.core.Tim
     if !r.is_ok() { fail status_error(r.status, code) }
     let .Some(xs) = read_xml(r.body) else { fail damaged("the reply isn't XML") }
     if xs[xs.len() - 1].path != "ObjectLockConfiguration" { fail damaged("the reply isn't an Object Lock configuration") }
-    // An empty configuration means that the bucket has none.
     xs.len() > 1
 }
 
-/// A bucket on an S3-compatible server.
 pub layer S3(move c: S3Config): norma.core.ObjectStore needs { http.Client, norma.core.Timer } {
     fn put(key: str, body: [u8], cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
         if key.len() == 0 { fail .NotApplied { detail: "bad key" } }
@@ -265,7 +241,6 @@ pub layer S3(move c: S3Config): norma.core.ObjectStore needs { http.Client, norm
         if r.status == 304 { return .None }
         if r.status != 200 { fail status_error(r.status, error_code(r.body)) }
         let now: str = etag_of(r)?
-        // Some servers ignore the condition.
         if now == etag { return .None }
         let size: u64 = r.body.len()
         .Some(norma.core.Object { etag: now, body: r.body, size })
@@ -323,7 +298,6 @@ pub layer S3(move c: S3Config): norma.core.ObjectStore needs { http.Client, norm
     }
 }
 
-/// Sends a delete. A target that is already gone counts as deleted, but a missing bucket doesn't.
 priv fn drop_it(c: S3Config, move call: Call, gone: str) needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let r: http.ClientResponse = send(c, move call)?
     if r.is_ok() { return }

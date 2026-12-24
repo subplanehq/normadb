@@ -1,8 +1,0 @@
-Package {
-    name: "commits"
-    version: "0.1.0"
-    entry: "commits.main"
-    deps: [
-        Dep { name: "verify", source: .Blood }
-    ]
-}

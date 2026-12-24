@@ -6,7 +6,6 @@ priv fn some_object(n: u64) -> ObjectRef {
     ObjectRef { id: ObjectId { epoch: Epoch { n: 1 }, nonce: Id128 { hi: 0, lo: 1 }, n }, len: 40, digest: Digest { hi: n, lo: 0 } }
 }
 
-/// A branch from the head of `parent`, or from an older snapshot if that has a tail.
 priv fn child_of(r: Root, parent: Branch, name: str) -> Branch {
     Branch {
         no: BranchNo { n: r.counters.next_branch }, name: name.clone(), parent: .Some(parent.no),
@@ -32,7 +31,6 @@ priv fn purge(n: u64) -> Purge {
     }
 }
 
-/// One of every kind of edit, right or wrong for `r`.
 priv fn draw_edit(mut t: std.Tape, r: Root, n: u64) -> Edit {
     let branches = r.branches.here()
     let some = branches[t.pick(branches.len())].clone()
@@ -67,9 +65,7 @@ test "after any run of edits the root obeys its rules and may follow the last on
             match (try next.edit(e, next.seq)) {
                 .Ok(_) => {
                     ok = ok && next.may_follow(r) && (try next.check()).is_ok()
-                    // Every branch in the tail exists, and no two branches share a name or number.
                     for x in next.tail { ok = ok && next.branch(x.branch) is .Some(_) }
-                    // A retained snapshot's branch, and all above it, are live or remembered.
                     let known = [b.clone() for b in next.dropped.here()]
                     for b in next.branches.here() { known.push(b.clone()) }
                     for s in next.retained.here() {
@@ -122,7 +118,6 @@ test "a dropped branch stays known while a snapshot or an old start depends on i
     r.edit(.AddRetained(s.clone()), Seq { n: 4 })?
     r.edit(.DropBranch(b.no), Seq { n: 5 })?
     r.edit(.DropBranch(a.no), Seq { n: 6 })?
-    // The snapshot needs b, and b's parent.
     assert [x.no for x in r.dropped.here()] == [b.no, a.no]
     let c = child(r, "c")
     c.parent = .Some(b.no)

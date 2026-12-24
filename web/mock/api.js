@@ -1,5 +1,3 @@
-// A stand-in for the engine with made-up records, for working on the interface and for its tests.
-// Like the engine, it refuses request fields that docs/api.md doesn't list. It is never shipped.
 'use strict';
 const T = '2025-11-02T09:00:00Z', enc = encodeURIComponent;
 const E = (type, key, properties, x = {}) => ({ id: `${type}/${key}`, kind: 'entity', type, key, properties, ...x });

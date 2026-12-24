@@ -12,7 +12,6 @@ priv const SMALL: str = """
     to = "C"
     """
 
-/// What a change of `SMALL` asks to check: names of types and relations.
 priv fn to_check(old: str, new: str) -> str fails { Invalid } {
     let next = fresh_counters()
     let o = compile_source(old, Names {}, mut next)?
@@ -81,7 +80,6 @@ test "two versions of a schema merge setting by setting" {
     assert rest == ""
     assert chosen.relations[0].weight == 3.0
 
-    // One side removes what the other changes.
     let gone = SMALL.replace("[entity.B]\n", "").replace("extends = \"A\"\n", "")
     let changed = SMALL.replace("extends = \"A\"", "extends = \"A\"\nabstract = true")
     let (_, lost) = merged(gone, changed, none)?
@@ -91,7 +89,6 @@ test "two versions of a schema merge setting by setting" {
     assert quiet.nodes.len() == 2
 }
 
-/// A random schema over fixed names, whose property `x` has one of five shapes. All of them compile.
 priv fn random_schema(shape_no: u64, mut t: std.Tape) -> str from {} {
     let out: str = "format = 1\n"
     let shapes: [str; 5] = ["type = 'string'", "type = 'text'", "type = 'enum', values = ['1']", "type = 'enum', values = ['1', '2']", "type = 'string', many = true"]
@@ -145,7 +142,6 @@ priv fn random_record(mut t: std.Tape) -> norma.core.Record {
     r
 }
 
-/// `old` with one declaration swapped, so that nothing else hides a missing check. May not compile.
 priv fn one_change(old: str, shape_no: u64, mut t: std.Tape) -> str from {} fails { Invalid } {
     let list = declarations(Schema.parse(old)?)
     let more = declarations(Schema.parse(random_schema(shape_no, mut t))?)
@@ -159,7 +155,6 @@ priv fn one_change(old: str, shape_no: u64, mut t: std.Tape) -> str from {} fail
     write_declarations("", out)
 }
 
-/// Whether `check` finds nothing wrong with `touched`.
 priv fn clean(o: Ontology, records: Map<str, norma.core.Record>, touched: Vec<Touched>) -> bool fails { norma.core.Damaged, norma.core.IndexError } {
     let same = Ontology.decode(o.encode())?
     let copy: Map<str, norma.core.Record> = records.clone()

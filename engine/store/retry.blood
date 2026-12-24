@@ -1,14 +1,11 @@
-/// Retries that are safe whatever the caller does. Writes to the root aren't among them: the commit
-/// protocol decides those.
+/// Writes to the root aren't retried here: the commit protocol decides those.
 namespace norma.store
 
-/// Waits before try `n` (from 1): 50 ms, doubling up to 3.2 s.
 priv fn backoff(n: u64) needs { norma.core.Timer } {
     let factor: u64 = 1 << std.num.min(n - 1, 6)
     norma.core.Timer.sleep_ns((50_000_000 * factor).to_i64())
 }
 
-/// Repeats reads that got no clear answer, up to `tries` times in all. Every write goes through once.
 pub layer RetryReads(tries: u64): norma.core.ObjectStore needs { norma.core.ObjectStore, norma.core.Timer } {
     fn get(key: str, range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
         for n in 1..tries {
@@ -43,10 +40,8 @@ pub layer RetryReads(tries: u64): norma.core.ObjectStore needs { norma.core.Obje
     ..
 }
 
-/// Uploads an object under a name that only this caller has ever used, and answers its etag. That
-/// makes a retry safe: if the name is taken, an earlier try of ours landed.
-///
-/// After a failure other than `NotApplied` or `Denied`, the object may exist, or appear later.
+/// The name must be one that only this caller has ever used. Then a taken name means that an earlier try of ours
+/// landed. After a failure other than `NotApplied` or `Denied`, the object may exist, or appear later.
 pub fn put_new(key: str, body: [u8], tries: u64) -> str needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.StoreError } {
     loop (n: u64 = 1) {
         let e: norma.core.StoreError = match (try norma.core.ObjectStore.put(key, body, .Absent)) {
@@ -66,27 +61,22 @@ pub fn put_new(key: str, body: [u8], tries: u64) -> str needs { norma.core.Objec
     }
 }
 
-/// The part size for an object of `size` bytes: 8 MiB, or more if 10,000 parts wouldn't be enough.
 pub fn part_size(size: u64) -> u64 ensures { r => r >= 5_242_880 && (size == 0 || (size - 1) / r < 10_000) } {
     std.num.max(8_388_608, size / 10_000 + 1)
 }
 
-/// Like [[put_new]], in parts of `part` bytes, for objects too large for one request.
 pub fn put_new_parts(key: str, body: [u8], part: u64, tries: u64) -> str needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.StoreError } {
     if part == 0 || body.len() <= part { return put_new(key, body, tries)? }
     let id: str = start(key, tries)?
     match (try send_parts(key, id, body, part, tries)) {
         .Ok(etag) => etag.clone(),
         .Err(e) => {
-            // Unfinished uploads never expire by themselves. One that this misses shows up in
-            // `list_uploads`, where clean-up finds it.
             let _ = try norma.core.ObjectStore.abort_upload(key, id)
             fail e.clone()
         },
     }
 }
 
-/// A lost reply leaves an upload that nobody knows. Clean-up finds it by listing uploads.
 priv fn start(key: str, tries: u64) -> str needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.StoreError } {
     loop (n: u64 = 1) {
         match (try norma.core.ObjectStore.start_upload(key)) {

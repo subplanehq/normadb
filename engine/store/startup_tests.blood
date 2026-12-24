@@ -1,5 +1,3 @@
-/// The startup check has to accept a correct bucket, also behind a bad network, and refuse every
-/// flaw that real systems have shown.
 namespace norma.store
 
 priv fn verdict(scratch: str) -> str needs { norma.core.ObjectStore, std.tasks.Tasks } {

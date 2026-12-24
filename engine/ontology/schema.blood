@@ -1,19 +1,13 @@
-/// The schema file: TOML that a team keeps in Git. This file holds its data model and its reader.
-/// `write.blood` turns a schema back into text, and `compile.blood` turns it into the form that
-/// the engine reads.
 namespace norma.ontology
 
-/// The only schema format version this build reads.
 pub const FORMAT: i64 = 1
 
-/// What a node type describes. Relations have their own declaration.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum NodeKind {
     Entity
     Passage
 }
 
-/// The value a property holds. `Text` is searched with BM25. `String` is matched exactly.
 @derive(Eq, Show)
 pub enum ValueType {
     Text
@@ -21,75 +15,54 @@ pub enum ValueType {
     Int
     Float
     Bool
-    /// A calendar day, `2026-12-23`.
     Date
-    /// An instant with an offset, `2026-12-23T10:00:00Z`.
     DateTime
-    /// One of a fixed list of strings.
     OneOf(Vec<str>)
 }
 
-/// How a `Text` property is indexed.
 @derive(Eq, Show)
 pub struct TextOptions {
-    /// The BM25 field weight.
     pub weight: f64 = 1.0
-    /// A language code such as `en`. Empty means that words are not stemmed.
     pub language: str = ""
 }
 
-/// A property as one type or relation declares it.
 @derive(Eq, Show)
 pub struct Property {
     pub name: str
     pub value: ValueType
-    /// The property holds a list of values.
     pub many: bool = false
     pub required: bool = false
-    /// No two records of the declaring type, subtypes included, may share a value.
     pub unique: bool = false
     pub text: TextOptions = TextOptions {}
     pub description: str = ""
 }
 
-/// An entity or passage type.
 @derive(Eq, Show)
 pub struct NodeType {
     pub name: str
     pub kind: NodeKind
-    /// Parent types. A search for a parent also finds this type.
     pub extends: Vec<str> = []
-    /// An abstract type has no records of its own, only subtypes.
     pub is_abstract: bool = false
     pub properties: Vec<Property> = []
     pub description: str = ""
 }
 
-/// How many relations of one type a node may have on one side.
 @derive(Copy, Eq, Show)
 pub struct Count {
     pub min: u64 = 0
-    /// `None` is unlimited.
     pub max: Option<u64> = .None
 }
 
-/// A relation type, stored once in the direction `from` to `to`.
 @derive(Eq, Show)
 pub struct RelationType {
     pub name: str
     pub from_types: Vec<str>
     pub to_types: Vec<str>
-    /// The name of the same edge read backwards. Empty if there is none.
     pub inverse: str = ""
-    /// The edge has no direction, like `knows`.
     pub symmetric: bool = false
-    /// A query may follow this relation step by step, as in part of a part.
     pub chain: bool = false
-    /// The default weight in graph expansion.
     pub weight: f64 = 1.0
-    /// Relations that leave one `from` node.
     pub outgoing: Count = Count {}
-    /// Relations that reach one `to` node.
     pub incoming: Count = Count {}
     pub properties: Vec<Property> = []
     pub description: str = ""
@@ -102,23 +75,19 @@ pub struct Schema {
     pub relations: Vec<RelationType> = []
 }
 
-/// One problem and where it is, as a dotted path in the schema file.
 @derive(Eq, Show)
 pub struct Issue {
     pub path: str
     pub message: str
-    /// Where the path is in the file, counted from 1. Zero if it has no place there.
     pub line: u64 = 0
     pub column: u64 = 0
 }
 
-/// A schema that can't be used. It lists every problem found, not only the first.
 @derive(Eq, Show)
 pub struct Invalid {
     pub issues: Vec<Issue>
 }
 
-/// The problems in one line each, for a person to read.
 pub fn Invalid.render(e: Invalid) -> str {
     let out: str = ""
     for i in e.issues {
@@ -139,7 +108,6 @@ pub const MAX_NODE_TYPES: u64 = 20_000
 pub const MAX_RELATION_TYPES: u64 = 4_000
 pub const MAX_PROPERTIES: u64 = 10_000
 
-/// Fields that every record already has, so no property may take their names.
 const RESERVED: [str; 8] = ["id", "type", "key", "source", "confidence", "valid_from", "valid_to", "acl"]
 
 pub fn is_reserved(name: str) -> bool {
@@ -149,7 +117,6 @@ pub fn is_reserved(name: str) -> bool {
     false
 }
 
-/// An ASCII letter, then ASCII letters, digits and `_`. Names stand inside public IDs.
 pub fn is_name(s: str) -> bool {
     if s.len() == 0 || s.len() > MAX_NAME_BYTES { return false }
     for i in 0..s.len() {
@@ -165,8 +132,6 @@ pub fn report(mut issues: Vec<Issue>, path: str, message: str) {
     issues.push(Issue { path: path.clone(), message: message.clone() })
 }
 
-/// Reads a schema file. It checks the shape of each declaration. Whether the declarations fit
-/// together is for `compile` to say.
 pub fn Schema.parse(text: str) -> Schema fails { Invalid } {
     if text.len() > MAX_SCHEMA_BYTES {
         fail Invalid { issues: [Issue { path: "", message: "the schema is over $MAX_SCHEMA_BYTES bytes" }] }
@@ -208,7 +173,6 @@ priv fn unknown_key(key: str, path: str, allowed: str, mut issues: Vec<Issue>) {
     report(mut issues, dotted(path, key), "is not a known setting. Known here: $allowed")
 }
 
-/// `path.key`, or `key` alone at the top.
 pub fn dotted(path: str, key: str) -> str {
     if path.len() == 0 { key.clone() } else { "$path.$key" }
 }
@@ -243,7 +207,6 @@ priv fn read_count(v: toml.Value, path: str, mut issues: Vec<Issue>) -> u64 {
     0
 }
 
-/// A list of strings, or one string on its own.
 priv fn read_names(v: toml.Value, path: str, mut issues: Vec<Issue>) -> Vec<str> {
     let out: Vec<str> = []
     match v {
@@ -343,7 +306,6 @@ priv fn read_properties(v: toml.Value, path: str, mut issues: Vec<Issue>) -> Vec
     out
 }
 
-/// `"text"` alone, or a table with a `type`.
 priv fn read_property(name: str, v: toml.Value, at: str, mut issues: Vec<Issue>) -> Property {
     let p = Property { name: name.clone(), value: .String }
     if v is .Str(s) {
@@ -414,7 +376,6 @@ priv fn value_type(s: str, path: str, mut issues: Vec<Issue>) -> ValueType {
     .String
 }
 
-/// The word for a value type in the schema file.
 pub fn ValueType.word(v: ValueType) -> str {
     match v {
         .Text => "text",

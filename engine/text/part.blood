@@ -1,15 +1,9 @@
-/// A stored part: every posting of a set of records, ordered by term.
-///
-/// Records have local numbers inside a part: 0 is the one with the lowest record number, and so on.
-/// Without gaps, blocks are smaller and more of them are bitmaps.
 namespace norma.text
 
 priv const MAGIC: u32 = 827872334
-/// The directory: what the two sections hold, where they are and their checksums.
 pub const HEADER: u64 = 192
 priv const INFO: u64 = 24
 
-/// Terms with fewer records are counted posting by posting, which is fast enough.
 pub const COUNT_FROM: u64 = 16384
 
 @derive(Eq, Show)
@@ -23,7 +17,6 @@ pub enum PartError { Damaged { why: str } }
 priv const TABLES: u64 = 14
 priv const MAIN: u64 = 12
 
-/// Writes a part. Call `term` in ascending order of the names, then `finish`.
 pub struct PartWriter {
     priv codec: Codec, priv acl: Vec<u32>, priv acls: u64, priv count_from: u64,
     priv passages: u64, priv tokens: u64, priv terms: u64,
@@ -32,8 +25,6 @@ pub struct PartWriter {
     priv lens: Vec<u32>, priv recs: Vec<u64>, priv last: Vec<u8>, priv tally: Vec<u64>,
 }
 
-/// `lens[r]` is record `r`'s length in tokens. `acl[r]` is the number of its access list. `recs` are
-/// the record numbers, ascending. Terms in `count_from` records or more get their numbers per ACL.
 pub fn PartWriter.new(codec: Codec, move recs: Vec<u64>, move lens: Vec<u32>, move acl: Vec<u32>, count_from: u64) -> PartWriter {
     assert lens.len() == acl.len() && lens.len() == recs.len()
     for i in 1..recs.len() { assert recs[i - 1] < recs[i] }
@@ -65,7 +56,6 @@ priv fn push_info(mut w: PartWriter, df: u64) {
     }
 }
 
-/// Adds a term. `docs` ascends, and there is at least one.
 pub fn PartWriter.term(mut w: PartWriter, name: [u8], docs: [u32], imps: [u16], spots: Spots) {
     assert docs.len > 0
     assert w.terms == 0 || std.slice.cmp(w.last, name) is .Less
@@ -146,7 +136,6 @@ pub fn PartWriter.finish(move w: PartWriter) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// The directory of a stored part, decoded.
 pub struct PartDirectory {
     priv ends: [u64; 14], priv crcs: [u32; 2],
     pub codec: Codec, pub passages: u64, pub tokens: u64, pub terms: u64,
@@ -162,7 +151,6 @@ pub fn PartDirectory.open(bytes: [u8]) -> PartDirectory fails { PartError } {
     let ends: [u64; 14] = [0; 14]
     for i in 0..TABLES {
         ends[i] = std.bytes.load_u64_le(bytes, 32 + i * 8)
-        // The limit keeps the sums below from overflowing.
         if ends[i] > 1099511627776 || (i > 0 && ends[i] < ends[i - 1]) { fail .Damaged("table range") }
     }
     let crcs = [std.bytes.load_u32_le(bytes, 32 + TABLES * 8), std.bytes.load_u32_le(bytes, 36 + TABLES * 8)]
@@ -172,22 +160,18 @@ pub fn PartDirectory.open(bytes: [u8]) -> PartDirectory fails { PartError } {
     }
 }
 
-/// Where the main section is, if the directory is at `at` of the object.
 pub fn PartDirectory.body(d: PartDirectory, at: u64) -> norma.core.Section {
     norma.core.Section { at: at + HEADER, len: d.ends[MAIN - 1], crc: d.crcs[0] }
 }
-/// Where the positions are.
 pub fn PartDirectory.spots(d: PartDirectory, at: u64) -> norma.core.Section {
     norma.core.Section { at: at + HEADER + d.ends[MAIN - 1], len: d.ends[TABLES - 1] - d.ends[MAIN - 1], crc: d.crcs[1] }
 }
 
-/// A part that is read in place.
 pub struct TextPart {
     priv ends: [u8], priv names: [u8], priv info: [u8], priv dir: [u8], priv best: [u8],
     priv data: [u8], priv per_acl: [u8], priv lens: [u8], priv acl: [u8],
     priv acl_docs: [u8], priv acl_toks: [u8], priv recs: [u8],
     pub codec: Codec, pub passages: u64, pub tokens: u64, pub terms: u64,
-    /// Number of local records.
     pub records: u64,
 }
 
@@ -208,7 +192,6 @@ pub fn TextPart.open(d: PartDirectory, main: [u8]) -> TextPart from { main } fai
     p
 }
 
-/// Opens a whole part, as `PartWriter.finish` gives it.
 pub fn TextPart.of(bytes: [u8]) -> TextPart fails { PartError } {
     let d = PartDirectory.open(bytes)?
     let s = d.body(0)
@@ -237,7 +220,6 @@ pub fn TextPart.check(p: TextPart) fails { PartError } {
     if !check_per_acl(p.acl_docs) || !check_per_acl(p.acl_toks) { fail .Damaged("numbers per access list") }
 }
 
-/// The name of term `i`.
 pub fn TextPart.name(p: TextPart, i: u64) -> [u8] {
     let from = if i == 0 { 0 } else { std.bytes.load_u32_le(p.ends, i * 4 - 4).to_u64() }
     p.names[from..std.bytes.load_u32_le(p.ends, i * 4).to_u64()]
@@ -245,7 +227,6 @@ pub fn TextPart.name(p: TextPart, i: u64) -> [u8] {
 
 @inline priv fn TextPart.place(p: TextPart, i: u64, field: u64, unit: u64) -> u64 { std.bytes.load_u32_le(p.info, i * INFO + field * 4).to_u64() * unit }
 
-/// The postings of term `i`.
 pub fn TextPart.term_at(p: TextPart, i: u64) -> Term {
     Term {
         codec: p.codec, df: p.place(i, 0, 1),
@@ -256,10 +237,8 @@ pub fn TextPart.term_at(p: TextPart, i: u64) -> Term {
     }
 }
 
-/// Positions of a term that a phrase needs, and the part's position section.
 pub struct TermSpots { priv dir: [u8], priv bytes: [u8] }
 
-/// `spots` is the whole section. `.None` if it doesn't belong to this part.
 pub fn TextPart.spots_at(p: TextPart, spots: [u8], i: u64) -> Option<TermSpots> from { spots } {
     let at = p.dir.len / 4
     if spots.len < at { return .None }
@@ -268,13 +247,11 @@ pub fn TextPart.spots_at(p: TextPart, spots: [u8], i: u64) -> Option<TermSpots> 
     .Some(TermSpots { dir: spots[p.place(i, 1, 4)..p.place(i + 1, 1, 4)], bytes: bytes[p.place(i, 5, 4)..p.place(i + 1, 5, 4)] })
 }
 
-/// The encoded postings of block `b`. Read them in order.
 pub fn TermSpots.block(s: TermSpots, b: u64) -> Varints from { s } {
     let at = std.num.min(std.bytes.load_u32_le(s.dir, b * 4).to_u64(), s.bytes.len)
     Varints { bytes: s.bytes, at }
 }
 
-/// The number of a term, by name.
 pub fn TextPart.find(p: TextPart, name: [u8]) -> Option<u64> {
     let lo: u64 = 0
     let hi = p.terms
@@ -289,7 +266,6 @@ pub fn TextPart.find(p: TextPart, name: [u8]) -> Option<u64> {
     .None
 }
 
-/// The local number of a record.
 pub fn TextPart.local(p: TextPart, rec: u64) -> Option<u64> {
     let lo: u64 = 0
     let hi = p.records
@@ -300,13 +276,9 @@ pub fn TextPart.local(p: TextPart, rec: u64) -> Option<u64> {
     if lo < p.records && p.rec(lo) == rec { .Some(lo) } else { .None }
 }
 
-/// A record's length in tokens.
 @inline pub fn TextPart.length(p: TextPart, r: u64) -> u32 { std.bytes.load_u32_le(p.lens, r * 4) }
-/// The record number of local record `r`.
 @inline pub fn TextPart.rec(p: TextPart, r: u64) -> u64 { std.bytes.load_u64_le(p.recs, r * 8) }
-/// A record's ACL number when the part was written.
 @inline pub fn TextPart.acl_of(p: TextPart, r: u64) -> u32 { std.bytes.load_u32_le(p.acl, r * 4) }
-/// Passages and tokens of the permitted ACLs, as the part was written.
 pub fn TextPart.stats_in(p: TextPart, allowed: [u64]) -> FieldStats {
     FieldStats { docs: sum_allowed(p.acl_docs, allowed), tokens: sum_allowed(p.acl_toks, allowed) }
 }

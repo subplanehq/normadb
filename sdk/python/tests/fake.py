@@ -1,4 +1,4 @@
-"""A small in-memory NormaDB that follows docs/api.md closely enough to test the SDKs.
+"""A small in-memory NormaDB close enough to the engine to test the SDKs.
 
 It refuses unknown fields, remembers request IDs, and can lose replies on command.
 The TypeScript tests use it too: ``python fake.py`` prints its port. Faults are set with

@@ -1,6 +1,5 @@
 namespace norma.core
 
-/// A store that only reads, over objects that the test holds.
 priv layer ObjectStore.Shelf(move objects: Map<str, Vec<u8>>): ObjectStore {
     fn get(key: str, _range: ByteRange) -> Object fails { StoreError } {
         match objects.get_view(key) {
@@ -35,7 +34,6 @@ priv fn part(object: ObjectRef, mask: Option<ObjectRef>) -> Part {
     }
 }
 
-/// Main has a paged part list. A backup reaches an older manifest. One object is condemned.
 priv fn sample(mut objects: Map<str, Vec<u8>>) -> (Root, ObjectRef) {
     let a = store(mut objects, seal(.Part, b"a"))
     let mask = store(mut objects, encode_object<Vec<RecNo>>(.Page, [RecNo.of(0)]))

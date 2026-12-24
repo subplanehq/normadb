@@ -1,9 +1,0 @@
-/// Spike 5 permission benchmarks and leak tests. Disposable. Never promote into the engine.
-Package {
-    name: "perms"
-    version: "0.1.0"
-    entry: "perms.main"
-    deps: [
-        Dep { name: "bitmap", source: .Blood, caps: [] }
-    ]
-}

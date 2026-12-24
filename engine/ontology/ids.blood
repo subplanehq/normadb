@@ -1,15 +1,11 @@
-/// Sets of types, and the numbers that names already have. The numbers themselves are
-/// `norma.core.TypeNo`, `RelationNo` and `PropNo`, from the counters in the root.
 namespace norma.ontology
 
-/// The numbers that names already have.
 pub struct Names {
     pub types: Map<str, norma.core.TypeNo> = Map.new()
     pub relations: Map<str, norma.core.RelationNo> = Map.new()
     pub properties: Map<str, norma.core.PropNo> = Map.new()
 }
 
-/// A set of node types, as one bit per type number.
 @derive(Show)
 pub struct TypeSet {
     priv words: Vec<u64>
@@ -29,7 +25,6 @@ pub fn TypeSet.insert(mut s: TypeSet, id: norma.core.TypeNo) {
     s.words[at] |= 1u64 << (id.n.to_u64() % 64)
 }
 
-/// One lookup, for use inside a scan.
 pub fn TypeSet.contains(s: TypeSet, id: norma.core.TypeNo) -> bool {
     let at: u64 = id.n.to_u64() / 64
     at < s.words.len() && (s.words[at] >> (id.n.to_u64() % 64)) & 1 == 1
@@ -47,7 +42,6 @@ pub fn TypeSet.is_empty(s: TypeSet) -> bool {
     true
 }
 
-/// Whether the two sets share a type.
 pub fn TypeSet.meets(a: TypeSet, b: TypeSet) -> bool {
     for i in 0..std.num.min(a.words.len(), b.words.len()) {
         if a.words[i] & b.words[i] != 0 { return true }
@@ -55,7 +49,6 @@ pub fn TypeSet.meets(a: TypeSet, b: TypeSet) -> bool {
     false
 }
 
-/// Whether every type of `a` is in `b`.
 pub fn TypeSet.within(a: TypeSet, b: TypeSet) -> bool {
     for i in 0..a.words.len() {
         let other: u64 = if i < b.words.len() { b.words[i] } else { 0 }
@@ -64,7 +57,6 @@ pub fn TypeSet.within(a: TypeSet, b: TypeSet) -> bool {
     true
 }
 
-/// The members, in rising order.
 pub fn TypeSet.members(s: TypeSet) -> Vec<norma.core.TypeNo> {
     let out: Vec<norma.core.TypeNo> = []
     for i in 0..s.words.len() {

@@ -1,9 +1,5 @@
-/// A simulated bucket as a plain value: it runs one request at a time, the way S3 orders requests
-/// on one key, and a fate decides what happens to the request and its reply on the way. It needs no
-/// service, so models can use it too. The layers over it are in `sim.blood`.
 namespace norma.store
 
-/// One request, owned, so that it can land after its sender has given up.
 @derive(Eq)
 pub enum Op {
     Put { key: str, body: Vec<u8>, cond: norma.core.Cond },
@@ -22,10 +18,8 @@ pub enum Op {
 
 @derive(Eq)
 pub enum Reply {
-    /// The etag of a write, or the ID of a new upload.
     Tag(str),
     Found(norma.core.Object),
-    /// `304 Not Modified`
     Same,
     Meta(norma.core.Meta),
     Done,
@@ -35,31 +29,22 @@ pub enum Reply {
     Failed(norma.core.StoreError),
 }
 
-/// What happens to one request on its way.
 @derive(Copy, Eq, Show)
 pub enum Fate {
     Fine,
-    /// Applied, but the caller sees `Unknown`.
     LoseReply,
-    /// Never applied. The caller sees `Unknown`.
     LoseRequest,
-    /// The caller sees `Unknown` now, and the request is applied `calls` calls later.
     Late { calls: u64 },
-    /// Applied twice, as after a hidden retry. The caller sees the second reply.
     Repeat,
-    /// `503`. Not applied, but the caller can't tell and sees `Unknown`.
     Busy,
-    /// The caller's node dies, before or after the request is applied.
     Crash { applied: bool },
 }
 
-/// How likely each fate is, in calls per thousand. Whatever is left is `Fine`.
 @derive(Copy, Eq, Show)
 pub struct Faults {
     pub lose_reply: u64 = 0,
     pub lose_request: u64 = 0,
     pub late: u64 = 0,
-    /// A late request lands after 1 to this many further calls.
     pub late_calls: u64 = 40,
     pub repeat: u64 = 0,
     pub busy: u64 = 0,
@@ -68,47 +53,36 @@ pub struct Faults {
 
 pub fn Faults.none() -> Faults { Faults {} }
 
-/// A bit of everything except crashes.
 pub fn Faults.rough() -> Faults {
     Faults { lose_reply: 40, lose_request: 40, late: 40, repeat: 20, busy: 20 }
 }
 
-/// Ways in which real S3-compatible systems get conditional writes wrong.
 @derive(Copy, Eq, Show)
 pub enum Flaw {
     None,
-    /// Accepts `If-Match` and ignores it.
     IgnoresMatch,
-    /// Accepts `If-None-Match: *` and ignores it.
     IgnoresAbsent,
-    /// Refuses a correct `If-Match`.
     RefusesMatch,
-    /// Checks a condition, then writes, so writers that overlap can all win.
     ChecksThenWrites,
-    /// Returns an overwritten object for a few calls more.
     StaleReads,
 }
 
-/// How many calls count as overlapping for `ChecksThenWrites` and `StaleReads`.
 pub const OVERLAP: u64 = 4
 
 pub struct SimConfig {
     pub seed: u64 = 0,
     pub faults: Faults = Faults {},
-    /// Every call takes between these two, split between request and reply.
     pub min_delay_ms: u64 = 0,
     pub max_delay_ms: u64 = 0,
     pub versioning: norma.core.Versioning = .Off,
     pub object_lock: bool = false,
     pub flaw: Flaw = .None,
-    /// S3 refuses to join smaller parts, except the last. Lower it to test with little data.
     pub min_part: u64 = 5_242_880,
 }
 
 pub struct Stored {
     pub body: Vec<u8>,
     pub etag: str,
-    /// The call that wrote it, and what it replaced.
     priv at: u64,
     priv before: Option<norma.core.Object>,
 }
@@ -131,7 +105,6 @@ priv struct LateOp {
     priv op: Op,
 }
 
-/// Counts of what happened, so a test can prove that it met the faults it meant to meet.
 @derive(Copy, Eq, Show)
 pub struct SimStats {
     pub calls: u64 = 0,
@@ -145,13 +118,10 @@ pub struct SimStats {
     pub crashes: u64 = 0,
 }
 
-/// One change to the stored objects, at the moment it took effect.
 @derive(Eq)
 pub struct Change {
     pub key: str,
-    /// What the object holds from now on. `None` if it was deleted.
     pub body: Option<Vec<u8>>,
-    /// Who sent the request, and whether it landed after its sender was told `Unknown`.
     pub node: u64,
     pub late: bool,
 }
@@ -167,10 +137,8 @@ pub struct SimState {
     priv revoked: Set<u64>,
     priv rng: u64,
     priv next_id: u64,
-    /// Changes to keys with this prefix are kept, oldest first.
     priv watched: Option<str>,
     priv changes: Vec<Change>,
-    /// Whose request is being applied, and whether it is a late one.
     priv acting: u64,
     priv acting_late: bool,
 }
@@ -188,8 +156,7 @@ priv fn shared_state(move config: SimConfig) -> Shared<Mutex<SimState>> {
     Shared.new_mutex<SimState>(SimState.new(move config))
 }
 
-/// FNV-1a. It stands in for a content hash: equal contents have equal etags, as on S3, which is the
-/// harder case for a protocol.
+/// Equal contents have equal etags, as on S3, which is the harder case for a protocol.
 @overflow(wrap)
 priv fn content_hash(bytes: [u8]) -> u64 {
     let h: u64 = 0xcbf2_9ce4_8422_2325
@@ -199,10 +166,8 @@ priv fn content_hash(bytes: [u8]) -> u64 {
     h
 }
 
-/// The etag the simulated bucket gives to an object with these bytes.
 pub fn sim_etag(bytes: [u8]) -> str { "\"${content_hash(bytes)}\"" }
 
-/// SplitMix64.
 @overflow(wrap)
 priv fn next_random(mut rng: u64) -> u64 {
     rng += 0x9e37_79b9_7f4a_7c15
@@ -234,7 +199,6 @@ priv fn draw_fate(mut s: SimState) -> Fate {
     .Fine
 }
 
-/// How long the next call takes, in nanoseconds.
 pub fn SimState.draw_delay(mut s: SimState) -> u64 {
     let low: u64 = s.config.min_delay_ms * 1_000_000
     let high: u64 = s.config.max_delay_ms * 1_000_000
@@ -242,33 +206,28 @@ pub fn SimState.draw_delay(mut s: SimState) -> u64 {
     low + next_random(mut s.rng) % (high - low + 1)
 }
 
-/// Sets the fates of the next calls, one each and in order. Random fates follow.
 pub fn SimState.plan(mut s: SimState, fates: [Fate]) {
     for f in fates { s.script.push(f) }
 }
 
 pub fn SimState.is_down(s: SimState, node: u64) -> bool { s.down.contains(node) }
 
-/// Every call of a dead node fails. Its late requests still land.
 pub fn SimState.crash(mut s: SimState, node: u64) {
     if s.down.insert(node) { s.stats.crashes += 1 }
 }
 
 pub fn SimState.restart(mut s: SimState, node: u64) { let _ = s.down.remove(node) }
 
-/// Expires a node's credentials: its calls are denied, and its late requests never land.
 pub fn SimState.revoke(mut s: SimState, node: u64) {
     let _ = s.revoked.insert(node)
     s.late.retain { l => l.node != node }
 }
 
-/// Keeps every change to keys with this prefix from now on, for `take_changes`.
 pub fn SimState.watch(mut s: SimState, prefix: str) {
     s.watched = .Some(prefix.clone())
     s.changes = []
 }
 
-/// The changes since the last call, in the order they took effect.
 pub fn SimState.take_changes(mut s: SimState) -> Vec<Change> { std.mem.take(mut s.changes) }
 
 priv fn note(mut s: SimState, key: str, body: Option<Vec<u8>>) {
@@ -279,7 +238,6 @@ priv fn note(mut s: SimState, key: str, body: Option<Vec<u8>>) {
 
 pub fn SimState.late_count(s: SimState) -> u64 { s.late.len() }
 
-/// Lands every late request now, in the order they are due.
 pub fn SimState.land_late(mut s: SimState) { land_due(mut s, std.u64.MAX) }
 
 priv fn is_write(op: Op) -> bool {
@@ -313,7 +271,6 @@ priv fn land_due(mut s: SimState, now: u64) {
 
 priv fn unknown(detail: str) -> Reply { .Failed(.Unknown { detail: detail.clone() }) }
 
-/// Runs one call from `node`: lands what is due, draws a fate, and answers what the caller sees.
 pub fn SimState.call(mut s: SimState, node: u64, move op: Op) -> Reply {
     s.stats.calls += 1
     let now: u64 = s.stats.calls
@@ -350,7 +307,6 @@ pub fn SimState.call(mut s: SimState, node: u64, move op: Op) -> Reply {
     }
 }
 
-/// Whether `cond` lets a write to `key` through, or the reply that refuses it.
 priv fn check(s: SimState, key: str, cond: norma.core.Cond) -> Option<norma.core.StoreError> {
     let flaw: Flaw = s.config.flaw
     let now: u64 = s.stats.calls
@@ -391,7 +347,6 @@ priv fn store(mut s: SimState, key: str, move body: Vec<u8>, move etag: str) {
     s.objects.insert(key.clone(), Stored { body, etag, at, before })
 }
 
-/// What a read of `key` sees.
 priv fn read(s: SimState, key: str) -> Option<norma.core.Object> {
     let .Some(o) = s.objects.get_view(key) else { return .None }
     if s.config.flaw is .StaleReads && o.at + OVERLAP > s.stats.calls {
@@ -400,7 +355,6 @@ priv fn read(s: SimState, key: str) -> Option<norma.core.Object> {
     .Some(norma.core.Object { etag: o.etag.clone(), body: o.body.clone(), size: o.body.len() })
 }
 
-/// The bytes `range` selects from an object of `size` bytes, as start and end.
 pub fn range_bounds(range: norma.core.ByteRange, size: u64) -> (u64, u64) ensures { r => r.0 <= r.1 && r.1 <= size } {
     match range {
         .All => (0, size),
@@ -418,7 +372,6 @@ priv fn find_upload(s: SimState, key: str, id: str) -> Option<u64> {
 
 priv fn page_limit(limit: u64) -> u64 { std.num.clamp(limit, 1, 1000) }
 
-/// The object that `op` is about, if it is about one.
 priv fn op_key(op: Op) -> Option<str> {
     match op {
         .Put { key, .. } | .Get { key, .. } | .GetIfChanged { key, .. } | .Head { key } | .Delete { key } | .StartUpload { key }
@@ -427,7 +380,6 @@ priv fn op_key(op: Op) -> Option<str> {
     }
 }
 
-/// Runs `op` against the bucket. No fault can happen here.
 pub fn apply(mut s: SimState, op: Op) -> Reply {
     if op_key(op) is .Some(key) && !key_ok(key) { return .Failed(.NotApplied { detail: "bad key" }) }
     match op {
@@ -497,7 +449,6 @@ pub fn apply(mut s: SimState, op: Op) -> Reply {
     }
 }
 
-/// Adds a part, or replaces the one with its number.
 priv fn set_part(mut parts: Vec<Part>, move part: Part) {
     let number: u64 = part.number
     parts.retain { p => p.number != number }
