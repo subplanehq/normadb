@@ -28,6 +28,10 @@ pub fn Node.seal(mut n: Node) -> bool needs { Ports } {
                 load.change = .Some(change)
                 load.command = .Some(n.commands[0].clone())
             },
+            .Ok(.Rows { .. }) => {
+                drop_command(mut n, norma.core.Fault.of(.NotReady, "merging changed records isn't supported yet"))
+                return false
+            },
             .Ok(.FoldFirst(b)) => {
                 if !n.root.tail.any({ t => t.branch == b }) {
                     drop_command(mut n, norma.core.Fault.of(.Internal, "the plan waits for a fold that is done"))
