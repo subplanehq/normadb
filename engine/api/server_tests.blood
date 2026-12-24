@@ -70,6 +70,7 @@ priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
     expect(mut bad, send(port, "POST /v1/ns/acme/import?request_id=import-0000000001&on_error=skip", LINES, lines), "200", ["\"lines\":3", "\"line\":2,\"code\":\"rule_violation\"", "\"line\":3,\"code\":\"bad_json\""])
     expect(mut bad, send(port, "POST /v1/ns/acme/search", JSON, "{\"min_seq\":3,\"text\":\"supplier\",\"explain\":true}"), "200", ["\"id\":\"Doc/1\"", "\"found_by\":[{\"search\":\"text\",\"rank\":1", "\"complete\":true", "\"stages\":["])
     expect(mut bad, send(port, "POST /v1/ns/acme/count", JSON, "{\"by\":\"@kind\"}"), "200", ["\"count\":4", "{\"value\":\"entity\",\"count\":2}"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/duplicates", JSON, "{\"type\":\"Person\"}"), "200", ["\"pairs\":[]", "\"next_cursor\":null"])
     let first = send(port, "POST /v1/ns/acme/records/list", JSON, "{\"limit\":3}")
     expect(mut bad, first, "200", ["\"next_cursor\":\"1.3."])
     let from = (try first.find("1.3.")).ok() ?? 0

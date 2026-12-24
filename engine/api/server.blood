@@ -23,7 +23,7 @@ pub const VERSION: str = "0.1.0"
 
 priv struct Route { method: http.Method, path: str, needs: Option<Right> }
 
-priv const ROUTES: [Route; 48] = [
+priv const ROUTES: [Route; 49] = [
     Route { method: .Get, path: "/v1/me", needs: .None },
     Route { method: .Post, path: "/v1/callers", needs: .None },
     Route { method: .Get, path: "/v1/ns", needs: .Some(.Read) },
@@ -36,6 +36,7 @@ priv const ROUTES: [Route; 48] = [
     Route { method: .Get, path: "/v1/ns/{ns}/record", needs: .Some(.Read) },
     Route { method: .Post, path: "/v1/ns/{ns}/neighbors", needs: .Some(.Read) },
     Route { method: .Post, path: "/v1/ns/{ns}/count", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/duplicates", needs: .Some(.Read) },
     Route { method: .Post, path: "/v1/ns/{ns}/write", needs: .Some(.Write) },
     Route { method: .Post, path: "/v1/ns/{ns}/import", needs: .Some(.Write) },
     Route { method: .Get, path: "/v1/ns/{ns}/requests/{name}", needs: .Some(.Write) },
@@ -75,7 +76,7 @@ priv const ROUTES: [Route; 48] = [
 ]
 
 /// Routes from here on need no key and are answered at once, so they work while every worker is busy.
-priv const OPEN_FROM: u64 = 45
+priv const OPEN_FROM: u64 = 46
 priv const UI: u32 = 100
 priv const UI_FILE: u32 = 101
 priv const UI_BARE: u32 = 102
@@ -183,6 +184,7 @@ priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Respons
         "GET /v1/ns/{ns}/record" => record_one(ns, c, query)?,
         "POST /v1/ns/{ns}/neighbors" => neighbors(ns, c, d)?,
         "POST /v1/ns/{ns}/count" => count(ns, c, d)?,
+        "POST /v1/ns/{ns}/duplicates" => duplicates(ns, c, d)?,
         "POST /v1/ns/{ns}/write" => write(ns, d)?,
         "POST /v1/ns/{ns}/import" => import_lines(ns, query, d)?,
         "GET /v1/ns/{ns}/requests/{name}" => request_state(ns, name)?,
