@@ -112,12 +112,3 @@ pub fn hop_all(s: Snapshot, q: Query, ask: norma.core.HopAsk) -> Vec<norma.core.
 {
     all_of(std.tasks.par_map(shard_list(s)) { k => try on_shard(s, q, k) { view, _, scope => try norma.core.GraphIndex.hop(view, ask, scope, q.deadline) } })?
 }
-
-/// The same for the graph steps, one shard after another: Blood lets no layer that borrows its state start tasks.
-pub layer norma.graph.Shards.Pinned(s: view Snapshot, q: view Query): norma.graph.Shards needs { norma.core.GraphIndex, norma.core.Permissions } {
-    fn hop(ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> fails { norma.core.IndexError } {
-        let out: Vec<norma.core.HopReply> = []
-        for k in 0..s.state.shards.len() { out.push(on_shard(s, q, k) { view, _, scope => try norma.core.GraphIndex.hop(view, ask, scope, q.deadline) }?) }
-        out
-    }
-}
