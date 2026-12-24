@@ -1,4 +1,3 @@
-/// Runs the real server on a loopback port and talks to it over a socket.
 namespace norma.api
 
 priv fn read_all(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
@@ -7,7 +6,6 @@ priv fn read_all(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoE
     std.bytes.to_str(reply.view_of())?
 }
 
-/// Sends one request and gives the whole answer.
 priv fn send(port: u16, line: str, headers: str, body: str) -> str needs { std.sys.Net } {
     try {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
@@ -21,7 +19,6 @@ priv fn send(port: u16, line: str, headers: str, body: str) -> str needs { std.s
 priv const JSON: str = "Authorization: Bearer secret\r\nContent-Type: application/json\r\n"
 priv const LINES: str = "Authorization: Bearer secret\r\nContent-Type: application/x-ndjson\r\n"
 
-/// Notes what is wrong with an answer.
 priv fn expect(mut bad: Vec<str>, answer: str, status: str, parts: [str]) {
     if !answer.starts_with("HTTP/1.1 $status") { bad.push("expected $status: ${answer[(try answer.find("\r\n\r\n")).ok() ?? 0..]}"); return }
     for p in parts { if !std.text.contains(answer, p) { bad.push("$p not in ${answer[(try answer.find("\r\n\r\n")).ok() ?? 0..]}") } }
@@ -58,32 +55,27 @@ priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
     expect(mut bad, send(port, "DELETE /v1/me", "", ""), "405", ["method_not_allowed", "Allow: "])
     expect(mut bad, send(port, "GET /v1/me", "", ""), "401", ["bad_key"])
     expect(mut bad, send(port, "GET /v1/me", "Authorization: Bearer secret\r\nX-Norma-User: Ann%20Li\r\nX-Norma-Groups: a,b\r\n", ""), "200", ["\"user\":\"Ann Li\"", "\"groups_count\":2", "X-Norma-Trace: "])
-    // A namespace.
     let create = "{\"request_id\":\"create-0000000001\",\"permissions\":false}"
     expect(mut bad, send(port, "PUT /v1/ns/acme", JSON, create), "201", ["\"name\":\"acme\"", "\"permissions\":false", "2023-11-14T"])
     expect(mut bad, send(port, "PUT /v1/ns/acme", JSON, create), "200", [])
     expect(mut bad, send(port, "PUT /v1/ns/other", JSON, create), "404", ["namespace_not_found"])
     expect(mut bad, send(port, "GET /v1/ns", JSON, ""), "200", ["{\"namespaces\":[\"acme\"]}"])
-    // Writing, and reading what was written.
     let write = "{\"request_id\":\"write-00000000001\",\"operations\":[{\"op\":\"put\",\"record\":{\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"ann\"}},{\"op\":\"put\",\"record\":{\"kind\":\"entity\",\"type\":\"Company\",\"key\":\"acme\"}},{\"op\":\"put\",\"record\":{\"kind\":\"relation\",\"type\":\"works_at\",\"from\":\"Person/ann\",\"to\":\"Company/acme\"}}]}"
     expect(mut bad, send(port, "POST /v1/ns/acme/write", JSON, write), "200", ["\"status\":\"committed\"", "\"seq\":2", "Person/ann"])
     expect(mut bad, send(port, "POST /v1/ns/acme/records/get", JSON, "{\"min_seq\":2,\"ids\":[\"Person/ann\",\"Person/bob\"]}"), "200", ["\"seq\":2", "\"key\":\"ann\"", ",null]"])
     expect(mut bad, send(port, "GET /v1/ns/acme/record?id=Company%2Facme", JSON, ""), "200", ["\"key\":\"acme\""])
     expect(mut bad, send(port, "GET /v1/ns/acme/record?id=Company%2Fnone", JSON, ""), "404", ["not_found"])
-    // Import, with one line that fails.
     let lines = "{\"kind\":\"passage\",\"type\":\"Doc\",\"key\":\"1\",\"text\":\"the supplier contract\"}\n{\"kind\":\"relation\",\"type\":\"mentions\",\"from\":\"Doc/1\",\"to\":\"Person/zoe\"}\nnot json\n"
     expect(mut bad, send(port, "POST /v1/ns/acme/import?request_id=import-0000000001", LINES, lines), "400", ["line 3"])
     expect(mut bad, send(port, "POST /v1/ns/acme/import?request_id=import-0000000001&on_error=skip", LINES, lines), "200", ["\"lines\":3", "\"line\":2,\"code\":\"rule_violation\"", "\"line\":3,\"code\":\"bad_json\""])
     expect(mut bad, send(port, "POST /v1/ns/acme/search", JSON, "{\"min_seq\":3,\"text\":\"supplier\",\"explain\":true}"), "200", ["\"id\":\"Doc/1\"", "\"found_by\":[{\"search\":\"text\",\"rank\":1", "\"complete\":true", "\"stages\":["])
     expect(mut bad, send(port, "POST /v1/ns/acme/count", JSON, "{\"by\":\"@kind\"}"), "200", ["\"count\":4", "{\"value\":\"entity\",\"count\":2}"])
-    // A list in two pages.
     let first = send(port, "POST /v1/ns/acme/records/list", JSON, "{\"limit\":3}")
     expect(mut bad, first, "200", ["\"next_cursor\":\"1.3."])
     let from = (try first.find("1.3.")).ok() ?? 0
     let cursor = first[from..first.len() - 2].clone()
     expect(mut bad, send(port, "POST /v1/ns/acme/records/list", JSON, "{\"limit\":3,\"cursor\":\"$cursor\"}"), "200", ["\"id\":\"Doc/1\"", "\"next_cursor\":null"])
     expect(mut bad, send(port, "POST /v1/ns/acme/records/list", JSON, "{\"cursor\":\"x\"}"), "400", ["bad_cursor"])
-    // A review and a merge.
     expect(mut bad, send(port, "POST /v1/ns/acme/branches", JSON, "{\"request_id\":\"branch-000000001\",\"name\":\"draft\"}"), "201", ["\"name\":\"draft\",\"parent\":\"main\"", "\"version\":2"])
     let at_least = "\"min_seq\":4"
     expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/diff", JSON, "{$at_least}"), "200", ["\"source_version\":2,\"target_version\":2", "\"counts\":{\"created\":0,\"changed\":1,\"deleted\":0},\"conflicts\":1", "\"id\":\"Person/ann\"", "\"confidence\":0.7", "\"next_cursor\":null"])
@@ -98,7 +90,6 @@ priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
     expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/merge", JSON, "{\"request_id\":\"merge-0000000001\",$versions,$choice}"), "200", ["\"applied\":{\"created\":0,\"changed\":1,\"deleted\":0}"])
     expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/merge", JSON, "{\"request_id\":\"merge-0000000002\",$versions,$choice}"), "409", ["version_changed"])
     expect(mut bad, send(port, "POST /v1/ns/acme/branches/main/diff", JSON, "{}"), "400", ["bad_request"])
-    // Restrictions, purges and what an operator asks.
     expect(mut bad, send(port, "POST /v1/ns/acme/purges", JSON, "{\"request_id\":\"purge-0000000001\",\"ids\":[\"Person/zoe\"]}"), "202", ["\"state\":\"started\",\"records\":1", "\"waiting_for\":[\"rewrite\"]"])
     expect(mut bad, send(port, "GET /v1/ns/acme/purges/00000000000000000000000000000006", JSON, ""), "200", ["\"completed_at\":null"])
     expect(mut bad, send(port, "POST /v1/ns/acme/restrictions", JSON, "{\"request_id\":\"restrict-00000001\",\"add\":[\"Person/b\",\"Person/a\"]}"), "200", ["\"seq\":7"])
@@ -111,13 +102,11 @@ priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
     expect(mut bad, send(port, "GET /v1/ns/acme/usage", JSON, ""), "200", ["\"records\":4,\"bytes_stored\":0", "\"since\":\"2023-"])
     expect(mut bad, send(port, "GET /v1/ns/acme/lost-writes", JSON, ""), "200", ["{\"nodes\":[]}"])
     expect(mut bad, send(port, "GET /v1/ns/acme/exports/export-1?cursor=1.0.0..e30", JSON, ""), "410", ["export_expired"])
-    // What must be refused.
     expect(mut bad, send(port, "POST /v1/ns/acme/search", "Authorization: Bearer secret\r\nContent-Type: text/plain\r\n", "{\"text\":\"a\"}"), "415", ["bad_content_type"])
     expect(mut bad, send(port, "POST /v1/ns/acme/search", JSON, "{\"txt\":\"a\"}"), "400", ["unknown_field"])
     expect(mut bad, send(port, "GET /v1/ns/acme", "Authorization: Bearer looks\r\n", ""), "404", ["namespace_not_found"])
     expect(mut bad, send(port, "PUT /v1/ns/blog", "Authorization: Bearer looks\r\nContent-Type: application/json\r\n", create), "403", ["\"details\":{\"right\":\"admin\"}"])
     expect(mut bad, send(port, "GET /v1/me", "Authorization: Bearer looks\r\nX-Norma-Groups: a\r\n", ""), "403", ["caller_not_allowed"])
-    // A registered caller.
     let known = send(port, "POST /v1/callers", JSON, "{\"user\":\"bob\",\"groups\":[\"x\"],\"rights\":[\"read\"]}")
     expect(mut bad, known, "200", ["\"caller\":\"", "\"expires_in_s\":3600"])
     let at = (try known.find("\"caller\":\"")).ok() ?? 0
@@ -173,7 +162,6 @@ test "an export in small pages holds every record once, entities first, and its 
             let _ = norma.core.Writer.create("t", norma.core.RequestId { text: "create-0000000001" }, norma.core.Settings.new(false), "")?
             let lines = "{\"kind\":\"passage\",\"type\":\"Doc\",\"key\":\"1\",\"text\":\"one\"}\n{\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"ann\"}\n{\"kind\":\"relation\",\"type\":\"mentions\",\"from\":\"Doc/1\",\"to\":\"Person/ann\"}\n{\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"bob\"}\n"
             let x = read_import(std.bytes.of_str(lines), norma.core.RequestId { text: "import-0000000001" }, "main", .Durable, .None, false)?
-            // The writer numbers records in order, so the relation's ends come first.
             let _ = norma.core.Writer.write("t", x.write)?
             norma.core.TimerControl.advance(2_000_000_000)
             let c = Caller { key: "k", user: .None, groups: .None, rights: Rights.all(), namespaces: ["t"] }

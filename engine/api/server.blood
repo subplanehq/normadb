@@ -1,21 +1,14 @@
-/// The HTTP server: routes, who is calling, and an orderly end (docs/api.md, sections 1, 2 and 13).
 namespace norma.api
 
 pub struct ApiConfig {
-    /// An IPv4 address or `localhost`.
     pub host: str = "127.0.0.1"
-    /// 0 lets the system choose.
     pub port: u16 = 8080
     pub keys: Vec<Key>
     /// Requests need no key and have every right. Only on a loopback address and without keys.
     pub development: bool = false
-    /// Files under `/ui/`. Empty if this server has no web interface.
     pub ui: Vec<UiFile>
-    /// Requests that run at the same time.
     pub workers: u64 = 8
-    /// Requests that may wait for their turn, running ones included. More are refused with `overloaded`.
     pub waiting: u64 = 256
-    /// How long running requests may finish during a shutdown.
     pub drain_ms: u64 = 30_000
 }
 
@@ -23,13 +16,11 @@ pub fn ApiConfig.new(move keys: Vec<Key>) -> ApiConfig { ApiConfig { keys: move 
 
 pub struct UiFile { pub name: str, pub content_type: str, pub bytes: Vec<u8> }
 
-/// Why the server didn't start or stopped early.
 @derive(Eq, Show)
 pub struct ServeError { pub why: str }
 
 pub const VERSION: str = "0.1.0"
 
-/// What a route needs. `None` stands for a route that any key may use.
 priv struct Route { method: http.Method, path: str, needs: Option<Right> }
 
 priv const ROUTES: [Route; 48] = [
@@ -89,7 +80,6 @@ priv const UI: u32 = 100
 priv const UI_FILE: u32 = 101
 priv const UI_BARE: u32 = 102
 
-/// The body of `/v1/health` and its kind.
 priv fn open_answer(at: u64, ready: bool) -> http.Response {
     if at == OPEN_FROM { return text_json(200, "{\"status\":\"ok\"}") }
     if at == OPEN_FROM + 2 { return text_json(200, "{\"version\":\"$VERSION\",\"api\":1}") }
@@ -106,7 +96,6 @@ priv fn ui_file(all: [UiFile], name: str) -> http.Response {
     fault_response(norma.core.Fault.of(.NoRoute, "There is nothing at this address."))
 }
 
-/// What runs on the connection's own thread: routing and answers that need no storage.
 priv layer Front(ui: view ApiConfig, handle_of: view http.ServerHandle): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..ROUTES.len() {
@@ -135,7 +124,6 @@ priv fn is_local(host: str) -> bool {
     name == "localhost" || name == "127.0.0.1"
 }
 
-/// The caller, and whether it may register others.
 priv fn caller_of(config: ApiConfig, req: http.Request) -> (Caller, bool) needs { Callers } fails { norma.core.Fault } {
     let span = req.head.headers
     let id = Identity.read(req.rx.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])?
@@ -232,7 +220,6 @@ priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Respons
     }
 }
 
-/// What runs on a worker: everything that may wait for storage.
 priv layer Work(move config: ApiConfig): http.WorkerHandler
     needs {
         Callers, Meter, norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Caretaker, norma.core.Blocks, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
@@ -248,7 +235,6 @@ priv layer Work(move config: ApiConfig): http.WorkerHandler
     }
 }
 
-/// `127.0.0.1` or `localhost` as a number.
 priv fn address(host: str) -> Option<u32> {
     if host == "localhost" { return .Some(http.LOOPBACK) }
     let out: u32 = 0
@@ -276,7 +262,6 @@ pub fn ApiConfig.check(c: ApiConfig) -> u32 fails { ServeError } {
     a
 }
 
-/// Serves until one of `signals` arrives. Then it takes no more requests, lets the running ones finish and returns.
 pub fn serve(move config: ApiConfig, signals: std.sys.SignalWatcher)
     needs {
         norma.core.Writer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.VectorIndex,
@@ -328,7 +313,6 @@ fn run(move config: ApiConfig, move server: http.BoundServer, handle: http.Serve
     if !ended { fail stop("the server stopped with an error") }
 }
 
-/// Looks for new commits in the background, so that queries rarely wait for one.
 priv fn keep_fresh(done: std.sync.Atomic<bool>) needs { norma.query.Snapshots, norma.core.Timer } {
     while !done.load(.SeqCst) {
         norma.query.Snapshots.tick()

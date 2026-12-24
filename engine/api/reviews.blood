@@ -1,10 +1,7 @@
-/// Diffs and merges (docs/api.md, section 8).
 namespace norma.api
 
-/// The longest that one review may take.
 priv const REVIEW_NS: i64 = 30_000_000_000
 
-/// Reviews a merge on a root that is at least as new as `at` asks.
 priv fn reviewed(ns: str, c: Caller, branch: str, to_parent: bool, settled: Vec<norma.core.Settled>, at: norma.query.ReadAt) -> Shared<norma.query.Reviewed> from {}
     needs {
         norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex,
@@ -80,7 +77,6 @@ fn read_wanted(m: Members, d: [u8]) -> norma.query.Wanted fails { norma.core.Fau
     x
 }
 
-/// One page of a diff. `from` is a position among the changes that match.
 fn diff_json(x: norma.query.Reviewed, wanted: norma.query.Wanted, from: u64, limit: u64) -> str {
     let r = x.review
     let picked = wanted.pick(r)
@@ -115,11 +111,9 @@ fn diff_json(x: norma.query.Reviewed, wanted: norma.query.Wanted, from: u64, lim
     w.finish()
 }
 
-/// Counts by type, kind, change and band of confidence.
 fn summary_json(x: norma.query.Reviewed) -> str {
     let r = x.review
     let at: Map<str, u64> = Map.new()
-    // A change that stands for its group, how many there are, and how many of them conflict.
     let groups: Vec<(str, u64, u64, u64)> = []
     for i in 0..r.changes.len() {
         let c = r.changes[i]
@@ -156,10 +150,8 @@ fn summary_json(x: norma.query.Reviewed) -> str {
     w.finish()
 }
 
-/// A diff is read in pages, so each page says which versions it goes on from.
 priv fn same_versions(r: norma.core.Review, source: u64, target: u64) -> bool { r.source_version.n == source && r.target_version.n == target }
 
-/// `409 version_changed` with the versions as they are now.
 priv fn changed_since(r: norma.core.Review) -> http.Response {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -208,7 +200,6 @@ fn diff_summary(ns: str, c: Caller, branch: str, d: [u8]) -> http.Response
     text_json(200, body)
 }
 
-/// Reads the value of one field by its name in a diff, such as `properties.city` or `text`, with the reader of patches.
 priv fn read_choice(field: str, value: Place, d: [u8]) -> norma.core.Field fails { norma.core.Fault } {
     let cut: Option<u64> = .None
     for start in ["properties.", "vectors.", "sparse.", "tokens."] { if field.starts_with(start) { cut = .Some(start.len()) } }
@@ -233,7 +224,6 @@ priv fn read_choice(field: str, value: Place, d: [u8]) -> norma.core.Field fails
     }
 }
 
-/// `@schema/<path>` stands for a setting of the schema.
 priv fn read_settled_id(p: Place, d: [u8]) -> norma.core.PublicId fails { norma.core.Fault } {
     let text = p.text(d)?
     let start = "@schema/"
@@ -302,7 +292,6 @@ fn merge_check(ns: str, c: Caller, branch: str, d: [u8]) -> http.Response
     out
 }
 
-/// Why this review can't be merged, if so.
 priv fn refusal(r: norma.core.Review, source: u64, target: u64) -> Option<http.Response> {
     if !same_versions(r, source, target) { return .Some(changed_since(r)) }
     if !is_settled(r) {
@@ -338,7 +327,6 @@ fn merge(ns: str, c: Caller, branch: str, d: [u8]) -> http.Response
         if no is .Some(r) { return r }
         counts = all
     }
-    // The writer checks the versions again, so nothing but what was reviewed can land.
     let r = command(ns, c, request, .Merge {
         branch: branch.clone(), to_parent: up, source_version: norma.core.ContentVersion { n: source }, target_version: norma.core.ContentVersion { n: target }, settled, message,
     })?

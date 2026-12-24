@@ -1,4 +1,3 @@
-/// The HTTP API described in `docs/api.md`: routes, callers, JSON in and out, import and export.
 Package {
     name: "norma.api"
     version: "0.1.0"

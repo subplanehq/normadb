@@ -1,27 +1,21 @@
-/// Exports (docs/api.md, section 7). The engine keeps nothing about an export but a retained snapshot. Everything else is
+/// Exports. The engine keeps nothing about an export but a retained snapshot. Everything else is
 /// in the cursor, so any node can answer the next page, also after a restart.
 ///
 /// A client could change its cursor, but only to ask for other records that it may read anyway: every page checks
 /// permissions again.
 namespace norma.api
 
-/// Names of the snapshots that exports keep. A client that exports a snapshot of its own gets `of-<name>`, and deleting
-/// that export leaves the snapshot alone.
 priv const OWN: str = "export-"
 priv const GIVEN: str = "of-"
 
-/// The selection has to fit in a URL, and the headers of a request in 8 KiB.
 priv const SELECTION_MAX: u64 = 3000
 priv const PAGE_BYTES: u64 = 4_194_304
 priv const PAGE_BYTES_MAX: u64 = 8_388_608
-/// Records read at once while a page fills up.
 priv const STEP: u64 = 256
 
-/// Where a page starts: the kind that is being written, and the record before it.
 @derive(Eq, Show)
 struct ExportAt { selection: str, vectors: bool, phase: u64, after: Option<u64> }
 
-/// The parts of the selection that a page needs, as JSON. `read_selection` reads it back.
 priv fn selection_text(m: Members, d: [u8]) -> str fails { norma.core.Fault } {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -58,11 +52,9 @@ fn read_export_at(s: str) -> ExportAt fails { norma.core.Fault } {
 }
 
 fn start_export(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots, norma.core.Timer } fails { norma.core.Fault } {
-    // Pages need `read`, and this keeps a snapshot, so it needs both.
     c.needs(.Snapshot)?
     let m = place(d)?.members(d, ["request_id", "branch", "snapshot", "kinds", "types", "filter", "include_vectors", "expires_in_s"])?
     let request = read_request_id(m.must(d, "request_id")?, d)?
-    // Refuses a bad filter now and not on the first page.
     let _ = read_selection(m, d)?
     let first = ExportAt { selection: selection_text(m, d)?, vectors: flag(m, d, "include_vectors", false)?, phase: 0, after: .None }
     let life: u64 = match m.take(d, "expires_in_s") { .Some(p) => p.count(d)?, .None => 3600 }
@@ -102,16 +94,13 @@ priv fn snapshot_of(export: str) -> str fails { norma.core.Fault } {
     fail norma.core.Fault.of(.NotFound, "there is no such export")
 }
 
-/// The records of one page as JSON Lines, and where the next one starts.
 priv fn fill(s: norma.query.Snapshot, c: Caller, move at: ExportAt, max: u64, deadline: norma.core.Deadline) -> (str, Option<ExportAt>)
     needs { norma.core.Ontologies, norma.core.RecordIndex, norma.core.TextIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
 {
     let raw = std.bytes.of_str(at.selection)
-    // The cursor came from the client, so it is checked like a request.
     let whole = try { read_selection(place(raw)?.members(raw, ["types", "kinds", "filter"])?, raw)? } catch { norma.core.Fault { .. } => fail bad_cursor() }
     let include = norma.query.Include { vectors: at.vectors }
     let out = ""
-    // Entities, then passages, then relations, so that the lines can be imported in this order.
     while at.phase < 3 {
         let kinds = norma.query.Kinds { entity: at.phase == 0 && whole.kinds.entity, passage: at.phase == 1 && whole.kinds.passage, relation: at.phase == 2 && whole.kinds.relation }
         if !kinds.entity && !kinds.passage && !kinds.relation { at.phase += 1; at.after = .None; continue }
@@ -158,7 +147,6 @@ fn drop_export(ns: str, c: Caller, export: str, query: [u8]) -> http.Response ne
     let p = Params.read(query, known)?
     let name = snapshot_of(export)?
     if export.starts_with(GIVEN) { return http.Response.no_content() }
-    // Dropping twice does no harm, so a client need not name the request.
     let request = match p.get("request_id") { .Some(r) => request_id(r, "request_id")?, .None => request_id("drop-${norma.core.Timer.random().to_hex()}", "request_id")? }
     try { let _ = command(ns, c, request, .Release { name })? } catch { norma.core.Fault { code, message, .. } => { if code != .SnapshotNotFound { fail norma.core.Fault.of(code, message) } } }
     http.Response.no_content()

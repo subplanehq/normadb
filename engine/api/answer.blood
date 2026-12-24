@@ -1,9 +1,7 @@
-/// Error answers, as section 14 of `docs/api.md` describes them.
 namespace norma.api
 
 pub fn retry_text(r: norma.core.Retry) -> str { match r { .No => "no", .Same => "same", .Changed => "changed" } }
 
-/// Seconds for `Retry-After`, or 0 to leave it out.
 priv fn wait_s(c: norma.core.Code) -> u64 {
     match c {
         .SlowDown | .Overloaded | .NotReady | .ShuttingDown | .PermissionsStale | .StorageUnavailable => 1,
@@ -29,7 +27,6 @@ pub fn put_violations(mut w: std.json.Writer, all: [norma.core.Violation]) {
 /// `details`, because no part of the request is wrong.
 pub fn fault_body(f: norma.core.Fault) -> str { body_with(f, "") }
 
-/// `details` is JSON, or empty.
 priv fn body_with(f: norma.core.Fault, details: str) -> str {
     let (_, name, retry) = f.code.wire()
     let w = std.json.Writer.new()
@@ -61,7 +58,6 @@ priv fn body_with(f: norma.core.Fault, details: str) -> str {
 
 pub fn fault_response(f: norma.core.Fault) -> http.Response { fault_with(f, "") }
 
-/// An error whose `details` a fault has no room for.
 pub fn fault_with(f: norma.core.Fault, details: str) -> http.Response {
     let (status, _, _) = f.code.wire()
     let out = http.Response.text(status, body_with(f, details)).with_content_type("application/json")
@@ -69,7 +65,6 @@ pub fn fault_with(f: norma.core.Fault, details: str) -> http.Response {
     if wait > 0 { out.with_header("Retry-After", "$wait") } else { out }
 }
 
-/// A fault about one part of the request.
 pub fn wrong(code: norma.core.Code, field: str, message: str) -> norma.core.Fault {
     norma.core.Fault { field: field.clone(), ..norma.core.Fault.of(code, message) }
 }

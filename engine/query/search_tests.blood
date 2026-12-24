@@ -2,7 +2,6 @@ namespace norma.query
 
 priv fn vector(x: f32, y: f32) -> norma.core.DenseVector { norma.core.DenseVector { space: "text", values: [x, y] } }
 
-/// People, companies and passages. The board alone sees the merger and what mentions it.
 priv fn company(spread: u64) -> Town {
     let w = town(spread)
     let ann = norma.core.Record.entity(id("Person/ann"))
@@ -33,7 +32,6 @@ priv fn request(text: str) -> SearchRequest { SearchRequest { text: .Some(norma.
 
 const LATER: norma.core.Deadline = norma.core.Deadline { at_ns: 1_000_000_000_000 }
 
-/// Runs a search with the test indexes, and gives the IDs in order.
 priv fn answers(w: Town, shards: u16, groups: [str], r: SearchRequest) -> str
     needs {
         norma.core.VectorIndex, norma.core.TextIndex, norma.core.GraphIndex, norma.core.RecordIndex, norma.core.Permissions,

@@ -1,19 +1,13 @@
-/// Merge reviews for one caller (docs/api.md, section 8). `norma.core.Reviews` works out what a merge would do, and this
-/// file makes sure that the caller may see all of it.
 namespace norma.query
 
 pub struct Reviewed {
     pub review: norma.core.Review
-    /// For each change, whether it lets someone newly see the record.
     pub widens: Vec<bool>
 }
 
-/// The last few reviews, because a client reads one in many pages. What a review holds depends only on its key, and never on
-/// the caller.
 pub shareable service ReviewShelf {
     fn find(key: str) -> Option<Shared<Reviewed>> from {};
     fn keep(key: str, r: view Shared<Reviewed>);
-    /// Whether this caller was found to see every record of it.
     fn is_cleared(key: str, who: norma.core.Digest) -> bool;
     fn clear(key: str, who: norma.core.Digest);
 }
@@ -55,7 +49,6 @@ pub layer ReviewShelf.Live: ReviewShelf {
     fn clear(key: str, who: norma.core.Digest) { Shared.with_mutex(state) { mut s => note_cleared(mut s, key, who) } }
 }
 
-/// The branch and its parent.
 priv fn both_sides(root: norma.core.Root, branch: str) -> (norma.core.Branch, norma.core.Branch) fails { norma.core.Fault } {
     let .Some(own) = root.branch_named(branch) else { fail norma.core.Fault.of(.BranchNotFound, "no branch has this name") }
     let up: Option<norma.core.Branch> = match own.parent { .Some(no) => root.branch(no), .None => .None }
@@ -65,8 +58,6 @@ priv fn both_sides(root: norma.core.Root, branch: str) -> (norma.core.Branch, no
 
 priv fn hidden_part() -> norma.core.Fault { norma.core.Fault.of(.ReviewForbidden, "you can't see every record that this merge would change") }
 
-/// Reviews a merge between a branch and its parent. Without the right to see every changed record, on each side and as it
-/// was before, the answer is `review_forbidden` and nothing else.
 pub fn review(ns: str, state: RootState, groups: Option<Vec<str>>, branch: str, to_parent: bool, settled: Vec<norma.core.Settled>, deadline: norma.core.Deadline) -> Shared<Reviewed> from {}
     needs { ReviewShelf, norma.core.Reviews, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
 {
@@ -106,7 +97,6 @@ priv fn list_number(table: norma.permissions.AclTable, r: Option<norma.core.Reco
     norma.core.NOBODY
 }
 
-/// Records looked up at once.
 priv const REVIEW_CHUNK: u64 = 1000
 
 priv fn sees_all(ns: str, state: RootState, b: norma.core.Branch, groups: Option<Vec<str>>, ids: Vec<norma.core.PublicId>, deadline: norma.core.Deadline) -> bool
@@ -141,14 +131,12 @@ priv fn may_review(ns: str, state: RootState, groups: Option<Vec<str>>, source: 
 
 pub const BANDS: u64 = 11
 
-/// The lower bound of a band of 0.1, in tenths. A confidence of exactly 1 has its own.
 pub fn band_of(confidence: f64) -> u64 {
     let k: u64 = 0
     while k + 1 < BANDS && (k + 1).to_f64() / 10.0 <= confidence { k += 1 }
     k
 }
 
-/// Which changes a reviewer asks for.
 @derive(Eq, Show)
 pub struct Wanted {
     pub types: Vec<str> = []
@@ -157,21 +145,17 @@ pub struct Wanted {
     pub only_conflicts: bool = false
     pub min_confidence: Option<f64> = .None
     pub max_confidence: Option<f64> = .None
-    /// So many random ones of those that match.
     pub sample: Option<u64> = .None
     pub seed: u64 = 0
 }
 
-/// The record that says what a change is about. It is the new one if there is one.
 pub fn subject(c: norma.core.RecordChange) -> Option<norma.core.Record> { if c.source is .Some(_) { c.source.clone() } else if c.base is .Some(_) { c.base.clone() } else { c.target.clone() } }
 
-/// Name of the type and kind of record that a change is about.
 pub fn subject_type(c: norma.core.RecordChange) -> (str, str) {
     let .Some(r) = subject(c) else { return (c.id.type_name.clone(), "entity") }
     match r.body { .Relation(k) => (k.type_name.clone(), "relation"), .Passage(_) => (c.id.type_name.clone(), "passage"), .Entity { .. } => (c.id.type_name.clone(), "entity") }
 }
 
-/// The confidence that the source gives. A deleted record has none.
 pub fn source_confidence(c: norma.core.RecordChange) -> Option<f64> { match c.source { .Some(r) => r.meta.confidence, .None => .None } }
 
 priv fn Wanted.takes(w: Wanted, c: norma.core.RecordChange) -> bool {
@@ -185,7 +169,6 @@ priv fn Wanted.takes(w: Wanted, c: norma.core.RecordChange) -> bool {
     true
 }
 
-/// Positions of the changes that match, in order of public ID. The same seed draws the same sample.
 pub fn Wanted.pick(w: Wanted, r: norma.core.Review) -> Vec<u64> {
     let all: Vec<u64> = [i for i in 0..r.changes.len() if w.takes(r.changes[i])]
     let .Some(n) = w.sample else { return all }

@@ -1,12 +1,9 @@
-/// A bucket and a writer in memory, just enough to test the server: every write goes into the root's tail, and nothing is
-/// ever folded.
 namespace norma.api
 
 priv struct Tiny { roots: Map<str, norma.core.Root>, commits: u64, down: bool }
 
 priv fn tiny() -> Shared<Mutex<Tiny>> { Shared.new_mutex<Tiny>(Tiny { roots: Map.new(), commits: 0, down: false }) }
 
-/// Types of the test ontology.
 priv fn number_of(name: str) -> u32 { match name { "Person" => 1, "Company" => 2, "Doc" => 3, "works_at" => 1, "mentions" => 2, _ => 9 } }
 
 priv fn numbers(root: norma.core.Root) -> Map<norma.core.PublicId, norma.core.RecNo> {
@@ -65,7 +62,6 @@ priv fn Tiny.write(mut t: Tiny, ns: str, w: norma.core.Write) -> norma.core.Writ
     norma.core.WriteReply { seq: .Some(t.publish(ns, root)), ids, replayed: false, upload_lag_ns: 0 }
 }
 
-/// Only what the tests ask for, and without most checks.
 priv fn Tiny.command(mut t: Tiny, ns: str, c: norma.core.CommandRequest) -> norma.core.CommandReply fails { norma.core.Fault } {
     let root = t.root(ns)?
     root.seq = norma.core.Seq { n: root.seq.n + 1 }
@@ -74,7 +70,6 @@ priv fn Tiny.command(mut t: Tiny, ns: str, c: norma.core.CommandRequest) -> norm
             let all: Vec<norma.core.Branch> = [b.clone() for b in root.branches.here()]
             all.push(norma.core.Branch { no: norma.core.BranchNo { n: all.len() + 1 }, name: name.clone(), parent: .Some(norma.core.MAIN), ..all[0].clone() })
             root.counters.next_branch = all.len() + 1
-            // The real writer folds first and shares the parts.
             let tail: Vec<norma.core.TailEntry> = [t.clone() for t in root.tail]
             for t in tail { root.tail.push(norma.core.TailEntry { branch: norma.core.BranchNo { n: all.len() }, seq: root.seq, ..t.clone() }) }
             root.branches = .Here(all)
@@ -189,7 +184,6 @@ priv fn of_kind(r: norma.core.Record, f: norma.core.Filter) -> bool {
     match f { .Is { value, .. } => value == .Text(kind_of(r)), .In { values, .. } => values.contains(.Text(kind_of(r))), .Or(all) => { for x in all { if of_kind(r, x) { return true } }; false }, .And(all) => { for x in all { if !of_kind(r, x) { return false } }; true }, .Not(all) => { for x in all { if of_kind(r, x) { return false } }; true }, _ => false }
 }
 
-/// Finds a passage by any word, and filters by kind.
 layer norma.core.TextIndex.Tiny: norma.core.TextIndex {
     fn stats(_v: norma.core.ShardView, _q: norma.core.TextQuery, _s: norma.core.Scope, _d: norma.core.Deadline) -> norma.core.WordStats { norma.core.WordStats { totals: norma.core.TextTotals { passages: 1, length: 1 }, passages: [1] } }
     fn search(v: norma.core.ShardView, q: norma.core.TextQuery, _stats: norma.core.WordStats, s: norma.core.Scope, _k: u32, _d: norma.core.Deadline) -> norma.core.Hits {
@@ -211,7 +205,6 @@ layer norma.core.VectorIndex.Unused: norma.core.VectorIndex {
     fn rescore(_v: norma.core.ShardView, _q: norma.core.DenseVector, hits: [norma.core.Hit], _k: u32, _d: norma.core.Deadline) -> Vec<norma.core.Hit> { hits.to_vec() }
 }
 
-/// Every branch review finds one change, in conflict until someone settles it.
 layer norma.core.Reviews.Tiny: norma.core.Reviews {
     fn review(_ns: str, root: norma.core.Root, _branch: str, _to_parent: bool, settled: [norma.core.Settled]) -> norma.core.Review fails { norma.core.Fault } {
         let changes: Vec<norma.core.RecordChange> = []

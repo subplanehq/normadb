@@ -1,9 +1,7 @@
-/// Access lists, restrictions, purges and what operators ask about a namespace (docs/api.md, sections 10, 11 and 13).
 namespace norma.api
 
 priv const LISTS_PER_WRITE: u64 = 10_000
 
-/// The access list table of a root that is at least as new as `at` asks.
 priv fn table_at(ns: str, at: norma.query.ReadAt) -> norma.permissions.AclTable needs { norma.query.Snapshots, norma.core.Blocks } fails { norma.core.Fault } {
     on_root(ns, at) { r => told_table(try norma.permissions.current_table(ns, r)) }?
 }
@@ -27,12 +25,10 @@ priv fn page_size(p: Params, max: u64) -> u64 fails { norma.core.Fault } {
     n
 }
 
-/// Lists are never deleted and never change their number, so a page can start after a number.
 fn acl_list(ns: str, query: [u8]) -> http.Response needs { norma.query.Snapshots, norma.core.Blocks } fails { norma.core.Fault } {
     let known: Vec<str> = ["limit", "cursor"]
     let p = Params.read(query, known)?
     let limit = page_size(p, 1000)?
-    // Number 0 is the list that allows nobody, and it has no name.
     let from: u64 = match p.get("cursor") { .Some(c) => std.num.max(read_cursor(c, 1)?.1[0], 1), .None => 1 }
     let t = table_at(ns, norma.query.ReadAt {})?
     let w = std.json.Writer.new()
@@ -106,7 +102,6 @@ fn acl_batch(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Wr
     done(request, command(ns, c, request, .SetAcls { rules })?)
 }
 
-/// Sorted by ID, so that a page can start after one even if others came or went.
 fn restrictions(ns: str, query: [u8]) -> http.Response needs { norma.query.Snapshots } fails { norma.core.Fault } {
     let known: Vec<str> = ["limit", "cursor"]
     let p = Params.read(query, known)?
@@ -146,7 +141,6 @@ priv fn waiting_name(x: norma.core.WaitingFor) -> str {
 priv fn put_time(mut w: std.json.Writer, name: str, ns: Option<i64>) { match ns { .Some(t) => w.field_str(name, time_text(t / 1000)), .None => w.field_null(name) } }
 
 priv fn put_purge(mut w: std.json.Writer, p: norma.core.Purge, waiting: [norma.core.WaitingFor], open: [norma.core.OpenLog]) {
-    // Nothing but a person can end these two.
     let stuck = waiting.any { x => x == .OpenNodes || x == .BucketVersioning }
     w.begin_object()
     w.field_str("id", p.no.to_hex())
@@ -175,7 +169,6 @@ priv fn put_purge(mut w: std.json.Writer, p: norma.core.Purge, waiting: [norma.c
     w.end_object()
 }
 
-/// The purges of a root, and the logs that it waits for.
 priv fn purges_at(ns: str, at: norma.query.ReadAt) -> (Vec<norma.core.Purge>, Vec<norma.core.OpenLog>) needs { norma.query.Snapshots } fails { norma.core.Fault } {
     on_root(ns, at) { r => .Ok((r.purges.clone(), r.open_logs.clone())) }?
 }
@@ -221,7 +214,6 @@ fn purge(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer
     fail norma.core.Fault.of(.NotFound, "this purge is complete, and the engine no longer lists it")
 }
 
-/// The one request that names its namespace in the body, because it is about a node.
 fn declare_destroyed(c: Caller, node: str, d: [u8]) -> http.Response needs { norma.core.Writer } fails { norma.core.Fault } {
     let m = place(d)?.members(d, ["request_id", "ns", "reason"])?
     let request = read_request_id(m.must(d, "request_id")?, d)?
@@ -260,7 +252,6 @@ fn status(ns: str) -> http.Response needs { norma.query.Snapshots, norma.core.Ti
     text_json(200, on_root(ns, norma.query.ReadAt {}) { r => .Ok(status_json(r, shards)) }?)
 }
 
-/// Requests by namespace since this process started.
 struct Used { writes: u64, queries: u64 }
 
 shareable service Meter {
@@ -283,7 +274,6 @@ layer Meter.Live(since: i64): Meter {
     fn read(ns: str) -> (Used, i64) { Shared.with_mutex(state) { mut c => (c.by_ns.get_cloned(ns) ?? Used { writes: 0, queries: 0 }, c.since) } }
 }
 
-/// What the newest state of `main` holds. Bytes count its parts, and not those that only old snapshots or branches keep.
 priv fn usage_json(s: norma.query.Snapshot, used: Used, since: i64) -> str {
     let bytes: u64 = 0
     let records: u64 = 0
@@ -310,7 +300,6 @@ fn usage(ns: str) -> http.Response needs { norma.query.Snapshots, norma.core.Tim
     text_json(200, on_snapshot(ns, norma.query.ReadAt {}, READ_MS) { s, _ => .Ok(usage_json(s, used, since)) }?)
 }
 
-/// Nodes that may still hold confirmed `fast` writes.
 fn lost_writes(ns: str) -> http.Response needs { norma.query.Snapshots } fails { norma.core.Fault } {
     let open: Vec<norma.core.OpenLog> = on_root(ns, norma.query.ReadAt {}) { r => .Ok(r.open_logs.clone()) }?
     let w = std.json.Writer.new()
