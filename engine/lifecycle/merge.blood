@@ -89,6 +89,7 @@ priv struct Outcome {
     schema: Option<str>
     schema_conflicts: Vec<str>
     unused: Vec<norma.core.PublicId>
+    circles: Vec<norma.core.Violation>
 }
 
 priv fn fields_of(r: Option<norma.core.Record>) -> Option<Fields> { match r { .Some(x) => .Some(Fields.of(x)), .None => .None } }
@@ -137,7 +138,7 @@ priv fn work_out(ns: str, base: Side, source: Side, target: Side, mark: norma.co
     needs { norma.core.ObjectStore, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError, norma.core.Fault }
 {
-    let o = Outcome { changes: [], puts: [], deletes: [], schema: .None, schema_conflicts: [], unused: [] }
+    let o = Outcome { changes: [], puts: [], deletes: [], schema: .None, schema_conflicts: [], unused: [], circles: [] }
     merge_schema(ns, base, source, target, settled, mut o)?
     let decided: Map<norma.core.PublicId, Vec<Resolution>> = Map.new()
     for x in settled {
@@ -179,7 +180,33 @@ priv fn work_out(ns: str, base: Side, source: Side, target: Side, mark: norma.co
         from += CHUNK
     }
     for id in decided.keys() { o.unused.push(id.clone()) }
+    o.circles = circles(o.puts, target)?
     o
+}
+
+/// Each side alone keeps combined records free of circles, but one may have combined A into B, and the
+/// other B into A.
+priv fn circles(puts: [norma.core.Record], target: Side) -> Vec<norma.core.Violation> needs { norma.core.RecordIndex } fails { norma.core.IndexError } {
+    let next: Map<norma.core.PublicId, Option<norma.core.PublicId>> = Map.new()
+    for p in puts { next.insert(p.id.clone(), p.same_as.clone()) }
+    let out: Vec<norma.core.Violation> = []
+    for p in puts {
+        let at = p.same_as.clone()
+        let seen: Set<norma.core.PublicId> = Set.new()
+        while at is .Some(id) {
+            if id == p.id {
+                out.push(norma.core.Violation { operation: .None, id: p.id.clone(), rule: "combined_in_circle", message: "both sides combined it, in opposite directions", field: "same_as" })
+                break
+            }
+            if !seen.insert(id.clone()) { break }
+            if !next.contains(id) {
+                let found = target.find([id.clone()])?
+                next.insert(id.clone(), match found[0] { .Some(r) => r.same_as.clone(), .None => .None })
+            }
+            at = next.get_cloned(id) ?? .None
+        }
+    }
+    out
 }
 
 priv struct Pair { child: norma.core.Branch, source: norma.core.Branch, target: norma.core.Branch, mark: norma.core.Seq }
@@ -228,6 +255,9 @@ pub fn plan_merge(ns: str, r: norma.core.Root, branch: str, to_parent: bool, sou
     let open: u64 = 0
     for c in o.changes { if c.conflicts.len() > 0 { open += 1 } }
     if open > 0 { fail norma.core.Fault.of(.MergeConflict, "$open records have changes that conflict") }
+    if o.circles.len() > 0 {
+        fail norma.core.Fault { code: .RuleViolation, message: "both sides combined the same records in opposite directions", field: "", violations: o.circles.clone() }
+    }
     let up = if to_parent { p.source.head } else { p.child.merged_up }
     let down = if to_parent { p.child.merged_down } else { p.source.head }
     let change = norma.core.Change { edits: [.MarkMerge { branch: p.child.no, base: p.source.manifest, up, down }], uploads: [] }
@@ -248,6 +278,7 @@ pub layer Previews: norma.core.Reviews needs { norma.core.ObjectStore, norma.cor
                 branch: p.target.no, was: p.target.content, schema: o.schema.clone(), puts: o.puts.clone(), deletes: o.deletes.clone(),
             })?
         }
+        violations.append_move(o.circles.clone())
         norma.core.Review {
             source_version: p.source.content, target_version: p.target.content, changes: o.changes.clone(),
             schema_conflicts: o.schema_conflicts.clone(), violations,

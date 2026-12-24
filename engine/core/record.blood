@@ -135,6 +135,8 @@ pub enum Field {
     Vector(DenseVector),
     Sparse(SparseVector),
     Tokens(MultiVector),
+    /// Only merges use it. Clients combine records instead.
+    SameAs(PublicId),
 }
 
 @derive(Copy, Eq, Show, bind.Pack)
