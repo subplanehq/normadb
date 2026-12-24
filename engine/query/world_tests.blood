@@ -1,11 +1,8 @@
-/// A small company as a snapshot, with everything in the tail, and simple versions of the indexes. The record and graph
-/// lookups are the real ones.
 namespace norma.query
 
 const STAFF: norma.core.AclNo = norma.core.AclNo { n: 1 }
 const BOARD: norma.core.AclNo = norma.core.AclNo { n: 2 }
 
-/// Names and numbers of the test ontology. `Company` is a subtype of `Org`, and `part_of` is a chain.
 priv fn type_of(name: str) -> Option<u32> {
     if name == "Person" { .Some(1) } else if name == "Org" { .Some(2) } else if name == "Company" { .Some(3) } else if name == "Passage" { .Some(4) } else { .None }
 }
@@ -34,7 +31,6 @@ layer norma.core.Ontologies.Plain: norma.core.Ontologies {
     fn describe(_ns: str, _o: norma.core.ObjectRef) -> str { "{}" }
 }
 
-/// Access lists come from the tail alone. Group "staff" sees list 1, and "board" sees both.
 layer norma.core.Permissions.Plain: norma.core.Permissions {
     fn permitted(_ns: str, _table: norma.core.ObjectRef, groups: [str]) -> Shared<norma.core.AclSet> {
         let word: u64 = 0
@@ -78,7 +74,6 @@ priv fn is_value(row: norma.core.Row, r: norma.core.Record, field: str, v: norma
 
 priv fn words(r: norma.core.Record) -> str { match r.body { .Passage(p) => p.text.clone(), _ => "" } }
 
-/// Counts words of the query that occur, and nothing else.
 layer norma.core.TextIndex.Plain: norma.core.TextIndex {
     fn stats(_v: norma.core.ShardView, _q: norma.core.TextQuery, _s: norma.core.Scope, _d: norma.core.Deadline) -> norma.core.WordStats { norma.core.WordStats { totals: norma.core.TextTotals { passages: 1, length: 1 }, passages: [1] } }
     fn search(v: norma.core.ShardView, q: norma.core.TextQuery, stats: norma.core.WordStats, s: norma.core.Scope, _k: u32, _d: norma.core.Deadline) -> norma.core.Hits {
@@ -87,7 +82,6 @@ layer norma.core.TextIndex.Plain: norma.core.TextIndex {
             if row.record is .Some(r) {
                 let n: u64 = 0
                 for w in q.text.split(" ") { if words(r).contains(w) { n += 1 } }
-                // The statistics must come from every shard.
                 if n > 0 { if s.fresh(row.rec) is .Some(rec) { hits.push(norma.core.Hit { rec, score: n.to_f64() + stats.passages[0].to_f64() / 100.0 * 0.0 }) } }
             }
         }
@@ -121,14 +115,12 @@ layer norma.core.VectorIndex.Plain: norma.core.VectorIndex {
     }
 }
 
-/// No folded parts, so nothing may be read but the ontology, and the test ontology doesn't read.
 layer norma.core.Blocks.Nothing: norma.core.Blocks {
     fn section(_ns: str, _o: norma.core.ObjectRef, _s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } { fail .TooLate }
     fn whole(_ns: str, _o: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } { fail .TooLate }
     fn forget(_ns: str, _o: [norma.core.ObjectId]) {}
 }
 
-/// Rows with numbers. Each record goes to its own block, so that shards share the work.
 struct Town { rows: Vec<norma.core.Row>, spread: u64 }
 
 fn town(spread: u64) -> Town { Town { rows: [], spread } }
@@ -168,7 +160,6 @@ fn Town.snapshot(w: Town, shards: u16, acls: bool) -> Snapshot needs { norma.cor
     let state = RootState { root: root.clone(), hidden: norma.core.RecordSet.new() }
     let manifest = norma.core.Manifest.empty(settings)
     manifest.ontology = .Some(nowhere)
-    // The table names one block that nothing uses, to set the number of shards.
     manifest.blocks = .Here([norma.core.BlockPlace { block: 60_000, shard: norma.core.ShardNo { n: shards - 1 } }])
     let loaded = told(try split("t", norma.core.MAIN, root.seq, manifest, w.rows.clone()))?
     Snapshot { ns: "t", branch: .Some("main"), name: .None, seq: root.seq, state: loaded, today: [], gone: norma.core.LastAcls.new(), hidden: state.hidden, acl_table: root.acl_table, settings }

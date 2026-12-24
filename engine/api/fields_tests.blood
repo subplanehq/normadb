@@ -39,7 +39,6 @@ test "times go both ways, also before 1970" {
 }
 
 test "vectors come as numbers or as base64" {
-    // 1.0, -2.5
     assert place(b"[1, -2.5]")?.floats(b"[1, -2.5]", 4)? == [1.0, -2.5]
     assert place(b"\"AACAPwAAIMA=\"")?.floats(b"\"AACAPwAAIMA=\"", 4)? == [1.0, -2.5]
     assert (try place(b"\"AACAPwAA\"")?.floats(b"\"AACAPwAA\"", 4)).is_err()

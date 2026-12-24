@@ -1,5 +1,3 @@
-/// The query engine: snapshot pins and leases, planning, rank fusion, the shard coordinator and the
-/// scan pool. Storage, time and the indexes come in as services.
 Package {
     name: "norma.query"
     version: "0.1.0"

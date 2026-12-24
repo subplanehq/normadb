@@ -1,4 +1,4 @@
-/// Random histories of writes, folds, branches, snapshots, backups, purges and late uploads, with the
+/// Random histories of writes, folds, branches, snapshots, purges, late uploads and lost roots, with the
 /// real clean-up and purge code running in between.
 namespace norma.lifecycle
 
@@ -17,6 +17,8 @@ priv struct Story {
     /// Every text ever written about each person, and those that a purge has to remove.
     written: Vec<Vec<str>>
     purged: Vec<str>
+    /// The branches as they were at each backup of the root.
+    copies: Map<norma.core.Seq, Vec<Expect>>
     count: u64
     log: str
 }
@@ -28,13 +30,13 @@ priv fn text_of(r: Option<norma.core.Record>) -> Option<str> {
 
 /// Runs one thing that a client, the worker or a reader could do.
 priv fn act(mut s: Story, mut t: std.Tape)
-    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
-    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
+    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex, std.tasks.Tasks }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference, norma.core.Stale }
 {
     let i = t.pick(s.branches.len())
     let no = s.branches[i].no
     let name = s.branches[i].name.clone()
-    let what = t.pick(14)
+    let what = t.pick(17)
     s.log = "${s.log} ${what}@${name}"
     match what {
         0 | 1 | 2 => {
@@ -69,7 +71,24 @@ priv fn act(mut s: Story, mut t: std.Tape)
             s.count += 1
             let _ = s.w.run("retain", plan_retain("ns", s.w.root, "s${s.count}", name, .Some(norma.core.Timer.wall_ns() + 300_000_000_000), 0)?)?
         },
-        8 => s.w.back_up()?,
+        8 => {
+            s.copies.insert(s.w.root.seq, s.branches.clone())
+            s.w.back_up()?
+        },
+        14 => {
+            // Any copy will do, also one that the root had dropped and clean-up hasn't deleted yet.
+            let found = survey("ns")?
+            let whole = [b.root.seq for b in found.backups if b.whole]
+            if whole.is_empty() { return }
+            let from = whole[t.pick(whole.len())]
+            let _ = s.w.lose_root(from)?
+            // The nodes were stopped, and their queries with them.
+            s.readers = []
+            s.branches = s.copies.get_cloned(from) ?? []
+            for b in 0..s.branches.len() {
+                for n in 0..CAST { if s.branches[b].bios[n] is .Some(x) { if s.purged.contains(x) { s.branches[b].bios[n] = .None } } }
+            }
+        },
         9 => {
             if s.w.root.purges.len() == 3 { return }
             let n = t.pick(CAST)
@@ -129,10 +148,10 @@ priv fn Side.hides(side: Side, r: norma.core.Root, id: norma.core.PublicId) -> b
 }
 
 priv fn story(mut t: std.Tape) -> str
-    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
-    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
+    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex, std.tasks.Tasks }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference, norma.core.Stale }
 {
-    let s = Story { w: World.new()?, branches: [Expect { no: norma.core.MAIN, name: "main", bios: [.None, .None, .None] }], readers: [], written: [[], [], []], purged: [], count: 0, log: "" }
+    let s = Story { w: World.new()?, branches: [Expect { no: norma.core.MAIN, name: "main", bios: [.None, .None, .None] }], readers: [], written: [[], [], []], purged: [], copies: Map.new(), count: 0, log: "" }
     for _ in 0..t.pick(40) {
         act(mut s, mut t)?
         for _ in 0..t.pick(5) { let _ = s.w.turn()? }
@@ -153,8 +172,12 @@ priv fn story(mut t: std.Tape) -> str
 
 test "no history loses a reachable object, shows purged data or leaves garbage" (seed: u64) {
     verify.property(seed: seed, trials: 60) { mut t =>
-        provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
-            let bad = try { story(mut t)? } catch { _ => "it fails" }
+        provide { std.tasks.PoolTasks, Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+            let bad = try { story(mut t)? } catch {
+                BadReference { why, .. } => "bad reference: $why",
+                norma.core.Fault { message, .. } => "fault: $message",
+                _ => "it fails",
+            }
             if bad != "" { std.test.fail_msg(bad) }
             true
         } }

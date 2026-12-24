@@ -1,9 +1,7 @@
-/// Error answers, as section 14 of `docs/api.md` describes them.
 namespace norma.api
 
 pub fn retry_text(r: norma.core.Retry) -> str { match r { .No => "no", .Same => "same", .Changed => "changed" } }
 
-/// Seconds for `Retry-After`, or 0 to leave it out.
 priv fn wait_s(c: norma.core.Code) -> u64 {
     match c {
         .SlowDown | .Overloaded | .NotReady | .ShuttingDown | .PermissionsStale | .StorageUnavailable => 1,
@@ -27,7 +25,9 @@ pub fn put_violations(mut w: std.json.Writer, all: [norma.core.Violation]) {
 
 /// `RightRequired` and `NotWriter` name the right or the node in the fault's `field`. It goes to
 /// `details`, because no part of the request is wrong.
-pub fn fault_body(f: norma.core.Fault) -> str {
+pub fn fault_body(f: norma.core.Fault) -> str { body_with(f, "") }
+
+priv fn body_with(f: norma.core.Fault, details: str) -> str {
     let (_, name, retry) = f.code.wire()
     let w = std.json.Writer.new()
     w.begin_object()
@@ -36,7 +36,9 @@ pub fn fault_body(f: norma.core.Fault) -> str {
     w.field_str("code", name)
     w.field_str("message", f.message)
     let detail: str = match f.code { .RightRequired => "right", .NotWriter => "node", _ => "" }
-    if !detail.is_empty() {
+    if !details.is_empty() {
+        try { w.field_raw("details", details)? } catch { _ => {} }
+    } else if !detail.is_empty() {
         w.key("details")
         w.begin_object()
         w.field_str(detail, f.field)
@@ -54,14 +56,15 @@ pub fn fault_body(f: norma.core.Fault) -> str {
     w.finish()
 }
 
-pub fn fault_response(f: norma.core.Fault) -> http.Response {
+pub fn fault_response(f: norma.core.Fault) -> http.Response { fault_with(f, "") }
+
+pub fn fault_with(f: norma.core.Fault, details: str) -> http.Response {
     let (status, _, _) = f.code.wire()
-    let out = http.Response.text(status, fault_body(f)).with_content_type("application/json")
+    let out = http.Response.text(status, body_with(f, details)).with_content_type("application/json")
     let wait = wait_s(f.code)
     if wait > 0 { out.with_header("Retry-After", "$wait") } else { out }
 }
 
-/// A fault about one part of the request.
 pub fn wrong(code: norma.core.Code, field: str, message: str) -> norma.core.Fault {
     norma.core.Fault { field: field.clone(), ..norma.core.Fault.of(code, message) }
 }

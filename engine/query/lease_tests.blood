@@ -1,5 +1,3 @@
-/// A model of one reader, one writer and one deleter over [[RootView]] and [[Pin]]. The steps call
-/// the engine's own functions, so a change there is checked in every state.
 namespace norma.query
 
 priv fn at(n: u64) -> norma.core.Seq { norma.core.Seq { n } }
@@ -12,14 +10,12 @@ priv const NEVER: i64 = 99
 @derive(Copy, Eq, Show)
 priv enum LeaseBug { None, CountFromReply, TakeOlderAnswer, SkipLastCheck, IgnoreStaleAcls, RenewWithoutReading }
 
-/// A root request in flight. `seq` is what the bucket answered, or 0 before it did.
 @derive(Copy, Eq, Hash, Show)
 priv struct Ask { live: bool, sent: i64, seq: u64 }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct World {
     now: i64,
-    /// The newest commit, 1 or 2, and when commit 1 was replaced.
     head: u64,
     gone1: i64,
     a: Ask,
@@ -27,7 +23,6 @@ priv struct World {
     root: RootView,
     running: bool,
     pin: Pin,
-    /// A query answered from deleted objects, or started without a revocation it had to know of.
     read_deleted: bool,
     missed_revocation: bool,
     went_back: bool,
@@ -39,7 +34,6 @@ priv enum Move { Tick, Commit, Send { slot: u8 }, Serve { slot: u8 }, Receive { 
 @derive(Copy)
 priv struct Reader { bug: LeaseBug }
 
-/// Finished queries leave no trace, which keeps the number of states small.
 priv const NO_PIN: Pin = Pin { seq: norma.core.Seq { n: 0 }, deadline_ns: 0, lease_end_ns: 0 }
 priv const IDLE: Ask = Ask { live: false, sent: 0, seq: 0 }
 
@@ -79,7 +73,6 @@ impl verify.Model<World, Move> for Reader {
                 let ready = w.root.readiness(w.now, Freshness { acls: true }, RULES)
                 let v = if m.bug == .RenewWithoutReading { RootView { sent_ns: w.now, ..w.root } } else { w.root }
                 if ready == .CheckFirst && !(m.bug == .IgnoreStaleAcls || m.bug == .RenewWithoutReading) { return .None }
-                // Commit `seq + 1` may have revoked something. It must be known after `acl_stale_ns`.
                 let missed = w.now >= RULES.acl_stale_ns && replaced_at(w, w.root.seq.n) <= w.now - RULES.acl_stale_ns && replaced_at(w, w.root.seq.n) != NEVER
                 .Some(World { running: true, pin: v.pin(w.now, 9, RULES), missed_revocation: w.missed_revocation || missed, ..w })
             },
@@ -116,7 +109,6 @@ test "every planted lease bug is caught" {
 
 test "a read of the client's own write waits for its commit" {
     let v = RootView { seq: at(7), sent_ns: 1_000 }
-    // Milliseconds instead of nanoseconds, to keep the numbers short.
     let rules = MILLIS
     assert v.readiness(1_100, Freshness { acls: true, min_seq: at(7) }, rules) == .Go
     assert v.readiness(1_100, Freshness { acls: true, min_seq: at(8) }, rules) == .CheckFirst
