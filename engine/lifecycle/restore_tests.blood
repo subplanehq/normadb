@@ -1,0 +1,95 @@
+/// Restoring the root, case by case. The random histories cover purges and clean-up around it.
+namespace norma.lifecycle
+
+priv fn put_text(mut w: World, rec: u64, n: u64, text: str)
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+{ w.write(norma.core.MAIN, [person_row(rec, n, text)])? }
+
+test "a readable root is left alone, and a lost one comes back" {
+    provide { std.tasks.PoolTasks, Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w = World.new()?
+        put_text(mut w, 0, 0, "kept")?
+        w.back_up()?
+        put_text(mut w, 1, 1, "late")?
+        let refused = try { let _ = restore("ns", .None, false)?; false } catch { norma.core.Fault { code, .. } => code == .AlreadyExists, e => fail e }
+        assert refused
+        norma.core.ObjectStore.delete(norma.core.root_key("ns"))?
+        let done = restore("ns", .None, false)?
+        assert done.from.n == 1
+        let bytes = norma.core.ObjectStore.get(norma.core.root_key("ns"), .All)?
+        let r = norma.core.Root.decode(bytes.body)?
+        assert r.tail.len() == 1
+        assert r.epoch.n > w.root.epoch.n
+        assert r.backups.len() == 1
+    } }
+}
+
+test "a node with an open log holds a purge back after a restore" {
+    provide { std.tasks.PoolTasks, Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w = World.new()?
+        put_text(mut w, 0, 0, "secret")?
+        w.back_up()?
+        BucketControl.land(norma.core.open_log_key("ns", "node-b"), [])
+        assert w.run("purge", plan_purge("ns", w.root, [person(0)], "", 0)?)?
+        let done = w.lose_root(norma.core.Seq { n: 1 })?
+        assert done.open_nodes == ["node-b"]
+        assert done.purges.len() == 1
+        w.settle(60)?
+        assert w.root.purges[0].stage == .Waiting
+        assert w.keeper.waiting_for(w.root.purges[0].no) == [.OpenNodes]
+        assert w.run("declare", plan_declare(w.root, "node-b", "op", 0)?)?
+        w.settle(60)?
+        assert w.root.purges[0].stage == .Declared
+        assert w.mentions("secret") == 0
+        assert all_keys(norma.core.purge_marks_prefix("ns"))?.is_empty()
+    } }
+}
+
+test "a copy with a missing object isn't used" {
+    provide { std.tasks.PoolTasks, Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w = World.new()?
+        put_text(mut w, 0, 0, "first")?
+        w.back_up()?
+        w.fold(norma.core.MAIN)?
+        w.back_up()?
+        let parts = all_parts("ns", w.root)?
+        norma.core.ObjectStore.delete(parts[0].parts[0].object.id.key("ns"))?
+        let s = survey("ns")?
+        assert [b.whole for b in s.backups] == [true, false]
+        assert w.lose_root(s.backups[0].root.seq)?.from.n == 1
+        // The new root doesn't list the broken copy either.
+        assert w.root.backups.len() == 1
+    } }
+}
+
+test "a purge takes its rows out of a stored batch of the copy" {
+    provide { std.tasks.PoolTasks, Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w = World.new()?
+        let rows: Vec<norma.core.Row> = [person_row(0, 0, "secret"), person_row(1, 1, "open"), knows_row(2, (0, 0), (1, 1))]
+        w.root.counters.next_record = 3
+        let o = norma.core.WriterUploads.put("ns", norma.core.encode_object<norma.core.Batch>(.Batch, norma.core.Batch { requests: [], rows, replaces: [] }))?
+        assert w.commit(norma.core.Change { edits: [.AddRows { branch: norma.core.MAIN, was: norma.core.ContentVersion { n: 0 }, rows: 3, data: .Stored(o) }], uploads: [o] })?
+        w.back_up()?
+        w.fold(norma.core.MAIN)?
+        assert w.run("purge", plan_purge("ns", w.root, [person(0)], "", 0)?)?
+        let _ = w.lose_root(norma.core.Seq { n: 1 })?
+        let left = tail_rows("ns", w.root.tail[0])?
+        assert [r.rec for r in left] == [norma.core.RecNo.of(1)]
+        w.settle(60)?
+        assert w.root.purges[0].stage == .Complete
+        assert w.mentions("secret") == 0
+    } }
+}
+
+test "a mark whose purge never began goes away" {
+    provide { std.tasks.PoolTasks, Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w = World.new()?
+        put_text(mut w, 0, 0, "kept")?
+        let _ = plan_purge("ns", w.root, [person(0)], "", 0)?
+        assert all_keys(norma.core.purge_marks_prefix("ns"))?.len() == 1
+        w.settle(80)?
+        assert all_keys(norma.core.purge_marks_prefix("ns"))?.is_empty()
+        assert w.mentions("kept") == 1
+    } }
+}

@@ -1,0 +1,7 @@
+/// `blood build norma.bench.permissions.main --release -o permissions-bench`. Speed of the permission check on one shard of 10M records (docs/architecture.md, sections 10 and 13).
+Package {
+    name: "norma.bench.permissions"
+    version: "0.1.0"
+    caps: [.Clock, .Stdio, .Env]
+    deps: [Dep { name: "norma.core", source: .Path { path: "../../engine/core" } }, Dep { name: "norma.permissions", source: .Path { path: "../../engine/permissions" } }]
+}

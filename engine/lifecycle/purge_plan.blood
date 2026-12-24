@@ -7,18 +7,65 @@ priv const PURGE_IDS_MAX: u64 = 10_000
 priv const INLINE_ROWS: u64 = 256
 
 /// Rows in place, or in pages if there are many.
-priv fn paged<T: bind.Pack + std.Clone>(ns: str, move rows: Vec<T>, mut uploads: Vec<norma.core.ObjectRef>) -> norma.core.Paged<T> needs { norma.core.WriterUploads } fails { norma.core.Fault } {
+pub fn paged<T: bind.Pack + std.Clone>(ns: str, move rows: Vec<T>, mut uploads: Vec<norma.core.ObjectRef>) -> norma.core.Paged<T> needs { norma.core.WriterUploads } fails { norma.core.Fault } {
     if rows.len() <= INLINE_ROWS { return .Here(rows) }
     let page = norma.core.WriterUploads.put(ns, norma.core.encode_object<Vec<T>>(.Page, rows))?
     uploads.push(page)
     .Pages([page])
 }
 
+/// What a running purge leaves in the bucket outside the root. A root that is restored from a backup
+/// may be older than the purge, and then the purge starts again from this. It holds the IDs as they
+/// are, so it goes before the purge is reported complete.
+@derive(Eq, Show, bind.Pack)
+pub struct PurgeMark { pub no: norma.core.Id128, pub created: i64, pub reason: str, pub ids: Vec<norma.core.PublicId> }
+
+pub fn mark_key(ns: str, no: norma.core.Id128) -> str { "${norma.core.purge_marks_prefix(ns)}${no.to_hex()}" }
+
+/// Every number that these records have or had in this root, and those of relations in the tail that
+/// start or end at one of them. Relations in parts are found later, by their ends.
+pub fn rows_to_purge(ns: str, r: norma.core.Root, ids: [norma.core.PublicId]) -> Vec<norma.core.RecNo>
+    needs { norma.core.ObjectStore, norma.core.RecordIndex }
+    fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    let per_id = numbers_of(ns, r, ids)?
+    let gone: Set<norma.core.RecNo> = Set.new()
+    let found: Vec<norma.core.RecNo> = []
+    for recs in per_id { for x in recs { if gone.insert(x) { found.push(x) } } }
+    for t in r.tail {
+        let rows = tail_rows(ns, t) catch { _ => fail norma.core.Fault.of(.DamagedObject, "a stored batch can't be read") }
+        for row in rows {
+            if row.type_no is .Relation { source, destination, .. } {
+                if (gone.contains(source) || gone.contains(destination)) && gone.insert(row.rec) { found.push(row.rec) }
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+/// The purge's row for the root, in its first stage.
+pub fn new_purge(ns: str, r: norma.core.Root, m: PurgeMark, found: [norma.core.RecNo], mut uploads: Vec<norma.core.ObjectRef>) -> norma.core.Purge
+    needs { norma.core.WriterUploads, norma.core.Timer } fails { norma.core.Fault }
+{
+    let key = norma.core.Timer.random()
+    let records = paged<norma.core.RecNo>(ns, found.to_vec(), mut uploads)?
+    let hashes = [norma.core.purged_id(key, id) for id in m.ids]
+    let hidden_ids = paged<norma.core.Digest>(ns, hashes, mut uploads)?
+    norma.core.Purge {
+        no: m.no, seq: r.seq, cut: r.counters.next_record, stage: .Started, count: found.len(),
+        records, ids: hidden_ids, key, created: m.created, reason: m.reason.clone(), hidden: .None, completed: .None,
+        left_without_link: 0, declared: [],
+    }
+}
+
 /// Hides the records in one commit and leaves the rest to [[PurgeWork]].
 ///
-/// The commit strips the rows from every inline batch, ends all old approvals, and drops every backup
-/// copy of the root, because each reaches the old data. Stored batches are folded first, so that no
-/// row stays in the tail.
+/// The commit strips the rows from every inline batch and ends all old approvals. Stored batches are
+/// folded first, so that no row stays in the tail. Backup copies of the root stay until the rewrite is
+/// done, so that there is always one to restore from. The mark makes that safe: it is written before
+/// the commit, and [[restore]] starts the purge again if the copy doesn't know it.
 pub fn plan_purge(ns: str, r: norma.core.Root, ids: [norma.core.PublicId], reason: str, wall_ns: i64) -> norma.core.Plan
     needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.WriterUploads, norma.core.Timer }
     fails { norma.core.Fault }
@@ -27,40 +74,23 @@ pub fn plan_purge(ns: str, r: norma.core.Root, ids: [norma.core.PublicId], reaso
     if ids.len() == 0 { fail norma.core.Fault.of(.BadRequest, "a purge needs at least one ID") }
     if ids.len() > PURGE_IDS_MAX { fail norma.core.Fault.of(.LimitExceeded, "too many IDs in one purge") }
     for t in r.tail { if t.data is .Stored(_) { return .FoldFirst(t.branch) } }
-    let per_id = numbers_of(ns, r, ids)?
-    // Relations that are still in the tail. Those in parts are found later, by their ends.
-    let gone: Set<norma.core.RecNo> = Set.new()
-    let found: Vec<norma.core.RecNo> = []
-    for recs in per_id { for x in recs { if gone.insert(x) { found.push(x) } } }
-    for t in r.tail {
-        if t.data is .Inline(b) {
-            for row in b.rows {
-                if row.type_no is .Relation { source, destination, .. } {
-                    if (gone.contains(source) || gone.contains(destination)) && gone.insert(row.rec) { found.push(row.rec) }
-                }
-            }
-        }
-    }
-    found.sort()
-    let key = norma.core.Timer.random()
-    let uploads: Vec<norma.core.ObjectRef> = []
-    let records = paged<norma.core.RecNo>(ns, found.clone(), mut uploads)?
-    let hashes = [norma.core.purged_id(key, id) for id in ids]
-    let hidden_ids = paged<norma.core.Digest>(ns, hashes, mut uploads)?
-    let p = norma.core.Purge {
-        no: norma.core.Timer.random(), seq: r.seq, cut: r.counters.next_record, stage: .Started, count: found.len(),
-        records, ids: hidden_ids, key, created: wall_ns, reason: reason.clone(), hidden: .None, completed: .None,
-        left_without_link: 0, declared: [],
-    }
     let edits: Vec<norma.core.Edit> = []
     if r.purges.len() >= norma.core.PURGES_MAX {
         // Finished purges stay as a record for as long as there is room.
         let .Some(old) = oldest_done(r) else { fail norma.core.Fault.of(.LimitExceeded, "too many purges are running") }
         edits.push(.DropPurge(old))
     }
+    let found = rows_to_purge(ns, r, ids)?
+    let mark = PurgeMark { no: norma.core.Timer.random(), created: wall_ns, reason: reason.clone(), ids: ids.to_vec() }
+    let uploads: Vec<norma.core.ObjectRef> = []
+    let p = new_purge(ns, r, mark, found, mut uploads)?
+    let wrote = try norma.core.ObjectStore.put(mark_key(ns, mark.no), norma.core.encode_object<PurgeMark>(.Page, mark), .Always)
+    if wrote is .Err(_) {
+        norma.core.WriterUploads.drop(ns, uploads)
+        fail norma.core.Fault.of(.StorageUnavailable, "the purge can't be noted in the bucket")
+    }
     edits.push(.StartPurge { purge: p, rows: found })
     for b in r.branches.here() { edits.push(.NewContent(b.no)) }
-    for b in r.backups { edits.push(.SwapBackup { was: b.object, now: .None }) }
     .Ready(norma.core.Change { edits, uploads })
 }
 
