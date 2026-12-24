@@ -44,7 +44,7 @@ One package per area, in `engine/<area>`, with package name and namespace `norma
 | `engine/permissions` | Table of access lists, permission parts and their cache, commands that change them | |
 | `engine/query` | Snapshots, planner, fusion, shard coordinator | Threads |
 | `engine/api` | HTTP and JSON | Network |
-| `engine/worker` | Jobs: folding, compaction, splits. Record parts | |
+| `engine/worker` | Jobs: folding, compaction, splits, resharding. Record parts. The link between engine and worker process | Network, files, for that link |
 | `engine/supervisor` | Restarts the other processes | Processes |
 | `engine/app` | The program: roles and wiring | Everything |
 | `engine/verify` | Reference model, simulator and whole-system tests. Results are in [verification.md](verification.md) | |

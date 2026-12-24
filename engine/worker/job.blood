@@ -1,0 +1,111 @@
+/// What the engine asks the worker process to do, and what comes back. Both travel as bytes, so the
+/// worker needs nothing but object storage to run a job, and a job can be sent again to another worker.
+namespace norma.worker
+
+/// The kinds of parts, in two lanes. Parts of one job and lane hold the same records and are merged
+/// together. Codes have a lane of their own, because a cluster job collects records of many folds.
+priv const MAIN_LANE: [norma.core.PartKind; 11] = [
+    .Records, .KeyIndex, .VectorMiddle, .VectorExact, .RelationsOut, .RelationsIn, .Text, .Sparse, .Tokens, .Filters, .AclColumn,
+]
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum Lane { Main, Codes }
+
+pub fn lane_of(k: norma.core.PartKind) -> Lane { if k is .VectorCodes { .Codes } else { .Main } }
+
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct ShardCluster { pub shard: norma.core.ShardNo, pub no: norma.core.ClusterNo }
+
+@derive(Eq, Show, bind.Pack)
+pub enum Task {
+    /// Turns tail entries of one branch into parts.
+    Fold {
+        entries: Vec<norma.core.TailEntry>
+        places: Vec<norma.core.BlockPlace>
+        clusters: norma.core.Paged<norma.core.Cluster>
+        /// Clusters that another job is about to end. Nothing may be filed into them.
+        busy: Vec<ShardCluster>
+        /// First of [[FOUND_MAX]] cluster numbers that the job may use.
+        first: norma.core.ClusterNo
+    },
+    /// Merges whole groups of one shard and lane into one.
+    Merge { shard: norma.core.ShardNo, parts: Vec<norma.core.Part> },
+    /// Splits or dissolves a cluster. May use two numbers from `first`.
+    Tend {
+        shard: norma.core.ShardNo
+        seq: norma.core.Seq
+        parts: Vec<norma.core.Part>
+        clusters: norma.core.Paged<norma.core.Cluster>
+        space: str
+        task: norma.core.ClusterTask
+        first: norma.core.ClusterNo
+        busy: Vec<norma.core.ClusterNo>
+    },
+    /// Rewrites one group as two: one without `moving`, and one on shard `to` with nothing else.
+    Move { shard: norma.core.ShardNo, to: norma.core.ShardNo, staying: Vec<u32>, moving: Vec<u32>, parts: Vec<norma.core.Part> },
+}
+
+/// Cluster numbers set aside for a fold that meets a vector space for the first time.
+pub const FOUND_MAX: u64 = 65_536
+
+@derive(Eq, Show, bind.Pack)
+pub struct Work {
+    pub ns: str
+    pub job: norma.core.JobNo
+    /// The outputs are named after these and count from 0. The nonce belongs to this run of the job alone.
+    pub epoch: norma.core.Epoch
+    pub nonce: norma.core.Id128
+    pub settings: norma.core.Settings
+    /// Purges that had begun. Their records are left out.
+    pub purges: Vec<norma.core.Purge>
+    pub task: Task
+}
+
+/// A row that a fold went through, for the list of last access lists.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Step { pub rec: norma.core.RecNo, pub acl: norma.core.AclNo, pub id: norma.core.Digest, pub deleted: bool }
+
+/// What a job made. All parts are uploaded.
+@derive(Eq, Show, bind.Pack)
+pub struct Outcome {
+    pub parts: Vec<norma.core.Part>
+    pub begin: Vec<norma.core.Cluster>
+    pub end: Vec<norma.core.ClusterNo>
+    pub moved: Vec<norma.core.Moved>
+    /// Only for folds: the records whose older rows are out of date, in rising order.
+    pub hides: Vec<norma.core.RecNo>
+    pub changes: Vec<norma.core.ChangeList>
+    pub steps: Vec<Step>
+    /// Records that are new to the folded data, and those that are gone from it.
+    pub born: u64
+    pub died: u64
+}
+
+pub fn Outcome.new() -> Outcome { Outcome { parts: [], begin: [], end: [], moved: [], hides: [], changes: [], steps: [], born: 0, died: 0 } }
+
+/// Why a job ended without an outcome. The engine plans it again.
+@derive(Eq, Show, bind.Pack)
+pub struct JobFailed { pub why: str }
+
+/// Every object that a task reads.
+pub fn Task.inputs(t: Task) -> Vec<norma.core.ObjectId> {
+    let out: Vec<norma.core.ObjectId> = []
+    let parts: Vec<norma.core.Part> = []
+    match t {
+        .Fold { entries, clusters, .. } => {
+            for e in entries { if e.data is .Stored(r) { out.push(r.id) } }
+            if clusters is .Pages(p) { for r in p { out.push(r.id) } }
+        },
+        .Merge { parts: p, .. } => { parts = p.clone() },
+        .Tend { parts: p, clusters, .. } => {
+            parts = p.clone()
+            if clusters is .Pages(p) { for r in p { out.push(r.id) } }
+        },
+        .Move { parts: p, .. } => { parts = p.clone() },
+    }
+    for p in parts {
+        out.push(p.object.id)
+        if p.mask is .Some(m) { out.push(m.id) }
+    }
+    out
+}
