@@ -1,4 +1,3 @@
-/// Writes records as JSON (docs/api.md, section 3).
 namespace norma.api
 
 /// Integers above 2^53 - 1 go out as text, because most JSON readers would round them.
@@ -48,7 +47,6 @@ pub fn put_source(mut w: std.json.Writer, s: norma.core.Source) {
     w.end_object()
 }
 
-/// Source, confidence and validity, as fields of the object that is open.
 pub fn put_meta(mut w: std.json.Writer, m: norma.core.FactMeta) {
     if m.source is .Some(s) { w.key("source"); put_source(mut w, s) }
     if m.confidence is .Some(c) { w.field_f64("confidence", c) }
@@ -62,7 +60,6 @@ priv fn put_ids(mut w: std.json.Writer, ids: [norma.core.PublicId]) {
     w.end_array()
 }
 
-/// A record with what `include` asks for.
 pub fn put_record(mut w: std.json.Writer, r: norma.core.Record, include: norma.query.Include) {
     w.begin_object()
     w.field_str("id", r.id.text())
@@ -135,7 +132,6 @@ priv fn put_vectors(mut w: std.json.Writer, r: norma.core.Record) {
     }
 }
 
-/// One record as a line of an export. Reading it back gives the same record.
 pub fn record_json(r: norma.core.Record, include: norma.query.Include) -> str {
     let w = std.json.Writer.new()
     put_record(mut w, r, include)

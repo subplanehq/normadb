@@ -1,7 +1,5 @@
-/// Reading records, neighbours, lists and counts (docs/api.md, section 5), and the pages of an export.
 namespace norma.query
 
-/// What a list may show.
 @derive(Eq, Show)
 pub struct Selection {
     pub types: Vec<str>
@@ -12,7 +10,6 @@ pub struct Selection {
 
 pub struct Records { pub snapshot: SnapshotRef, pub records: Vec<Option<norma.core.Record>> }
 
-/// Records by public ID. A hidden one and a missing one look the same.
 pub fn read_records(s: Snapshot, groups: Option<Vec<str>>, ids: [norma.core.PublicId], vectors: bool, deadline: norma.core.Deadline) -> Records
     needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
 {
@@ -22,11 +19,9 @@ pub fn read_records(s: Snapshot, groups: Option<Vec<str>>, ids: [norma.core.Publ
     Records { snapshot: s.reference(), records: out }
 }
 
-/// The relations of one type and direction at a node.
 pub struct Group {
     pub type_name: str
     pub backwards: bool
-    /// Relations that the caller may see.
     pub total: u64
     pub items: Vec<(norma.core.Record, norma.core.Record)>
     pub step: norma.core.Step
@@ -34,10 +29,8 @@ pub struct Group {
 
 pub struct Neighbors { pub snapshot: SnapshotRef, pub node: norma.core.Record, pub groups: Vec<Group> }
 
-/// Relations of a page and all pages before it that one hop reads.
 pub const NEIGHBOURS_MAX: u64 = 1000
 
-/// One hop from a node, `per_group` best relations after `skip`.
 pub fn neighbors(s: Snapshot, groups: Option<Vec<str>>, id: norma.core.PublicId, names: [RelationName], only: Option<norma.core.Step>, skip: u64, per_group: u64, at: Option<i64>, deadline: norma.core.Deadline) -> Neighbors
     needs { norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
 {
@@ -80,7 +73,6 @@ pub fn neighbors(s: Snapshot, groups: Option<Vec<str>>, id: norma.core.PublicId,
     out
 }
 
-/// Every record that the caller may see and that matches, in order of record number.
 priv fn matching(s: Snapshot, q: Query, after: Option<norma.core.RecNo>, max: u64) -> Vec<norma.core.Seen>
     needs { norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
 {
@@ -95,7 +87,6 @@ priv fn matching(s: Snapshot, q: Query, after: Option<norma.core.RecNo>, max: u6
 priv fn matching_own(s: Snapshot, view: norma.core.ShardView, q: Query, scope: norma.core.Scope, shard: u64, after: Option<norma.core.RecNo>, max: u64) -> Vec<norma.core.Seen> {
     let out: Vec<norma.core.Seen> = []
     let next: u64 = match after { .Some(r) => r.n + 1, .None => 0 }
-    // Blocks of this shard, the tail's new ones included.
     let blocks: Vec<u32> = view.blocks.clone()
     for r in view.tail { if s.state.shard_of(r.rec) == shard && !blocks.contains(r.rec.block()) { blocks.push(r.rec.block()) } }
     blocks.sort()
@@ -114,12 +105,10 @@ priv fn matching_own(s: Snapshot, view: norma.core.ShardView, q: Query, scope: n
     out
 }
 
-/// Prepares a query over everything that a selection matches.
 priv fn begin_selection(s: Snapshot, groups: Option<Vec<str>>, x: Selection, deadline: norma.core.Deadline) -> Query
     needs { norma.core.TextIndex, norma.core.Permissions, norma.core.Ontologies, std.tasks.Tasks } fails { norma.core.Fault }
 {
     let q = begin(s, groups, deadline)?
-    // A list always needs the set of records, and every record has a kind.
     let f = scope_filter(s, x.kinds, x.types, x.filter, x.valid_at, .None)? ?? norma.core.Filter.Or([kind_is("entity"), kind_is("passage"), kind_is("relation")])
     q.only = told(try select(s, f, deadline))?
     q
@@ -128,11 +117,10 @@ priv fn begin_selection(s: Snapshot, groups: Option<Vec<str>>, x: Selection, dea
 pub struct RecordPage {
     pub snapshot: SnapshotRef
     pub records: Vec<norma.core.Record>
-    /// Where the next page starts, or `None` at the end.
+    pub numbers: Vec<norma.core.RecNo>
     pub next: Option<norma.core.RecNo>
 }
 
-/// A page of records after `after`. Pages stay on one snapshot, so nothing is skipped or repeated.
 pub fn list(s: Snapshot, groups: Option<Vec<str>>, x: Selection, after: Option<norma.core.RecNo>, limit: u64, vectors: bool, deadline: norma.core.Deadline) -> RecordPage
     needs { norma.core.TextIndex, norma.core.RecordIndex, norma.core.Permissions, norma.core.Ontologies, std.tasks.Tasks } fails { norma.core.Fault }
 {
@@ -151,16 +139,15 @@ priv fn list_page(s: Snapshot, q: Query, after: Option<norma.core.RecNo>, limit:
     for r in records { match r { .Some(x) => ids.push(x.id.clone()), .None => fail norma.core.Fault.of(.DamagedObject, "stored data is damaged") } }
     let ends = told(try ends_seen(s, q.unfiltered(), ids))?
     let out: Vec<norma.core.Record> = []
-    for i in 0..records.len() { if ends[i] { if records[i] is .Some(x) { out.push(x.clone()) } } }
-    RecordPage { snapshot: s.reference(), records: out, next: if more { .Some(found[found.len() - 1].no()) } else { .None } }
+    let numbers: Vec<norma.core.RecNo> = []
+    for i in 0..records.len() { if ends[i] { if records[i] is .Some(x) { out.push(x.clone()); numbers.push(found[i].no()) } } }
+    RecordPage { snapshot: s.reference(), records: out, numbers, next: if more { .Some(found[found.len() - 1].no()) } else { .None } }
 }
 
 pub struct Counted { pub snapshot: SnapshotRef, pub count: u64, pub groups: Vec<(norma.core.Value, u64)> }
 
-/// Records that one count may group. Each of them has to be read.
 pub const GROUPED_MAX: u64 = 100_000
 
-/// How many records match, and with `by`, how many for each value of a field. Relations with a hidden end don't count.
 pub fn count(s: Snapshot, groups: Option<Vec<str>>, x: Selection, by: Option<str>, deadline: norma.core.Deadline) -> Counted
     needs { norma.core.TextIndex, norma.core.RecordIndex, norma.core.Permissions, norma.core.Ontologies, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
 {
@@ -196,7 +183,6 @@ pub fn count(s: Snapshot, groups: Option<Vec<str>>, x: Selection, by: Option<str
     out
 }
 
-/// The values that a record counts under. A list counts once for each of its values.
 priv fn field_values(r: norma.core.Record, field: str) -> Vec<norma.core.Value> fails { norma.core.Fault } {
     if field == "@kind" { return [.Text(match r.body { .Entity { .. } => "entity", .Passage(_) => "passage", .Relation(_) => "relation" })] }
     if field == "@type" { return [.Text(match r.body { .Relation(k) => k.type_name.clone(), _ => r.id.type_name.clone() })] }

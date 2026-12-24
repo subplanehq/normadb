@@ -1,0 +1,153 @@
+/// Exports. The engine keeps nothing about an export but a retained snapshot. Everything else is
+/// in the cursor, so any node can answer the next page, also after a restart.
+///
+/// A client could change its cursor, but only to ask for other records that it may read anyway: every page checks
+/// permissions again.
+namespace norma.api
+
+priv const OWN: str = "export-"
+priv const GIVEN: str = "of-"
+
+priv const SELECTION_MAX: u64 = 3000
+priv const PAGE_BYTES: u64 = 4_194_304
+priv const PAGE_BYTES_MAX: u64 = 8_388_608
+priv const STEP: u64 = 256
+
+@derive(Eq, Show)
+struct ExportAt { selection: str, vectors: bool, phase: u64, after: Option<u64> }
+
+priv fn selection_text(m: Members, d: [u8]) -> str fails { norma.core.Fault } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for name in ["types", "kinds", "filter"] {
+        if m.take(d, name) is .Some(p) { let raw = p.raw(d)?; try { w.field_raw(name, raw)? } catch { _ => fail wrong(.BadJson, name, "not valid JSON") } }
+    }
+    w.end_object()
+    let s = w.finish()
+    if s.len() > SELECTION_MAX { fail wrong(.LimitExceeded, "filter", "the types and the filter of an export may take at most 3,000 bytes") }
+    s
+}
+
+fn ExportAt.text(x: ExportAt) -> str {
+    let after: str = match x.after { .Some(n) => "$n", .None => "" }
+    let vectors: u64 = if x.vectors { 1 } else { 0 }
+    "1.$vectors.${x.phase}.$after.${std.enc.base64_str(std.bytes.of_str(x.selection), .UrlNoPad)}"
+}
+
+priv fn bad_cursor() -> norma.core.Fault { wrong(.BadCursor, "cursor", "This cursor can't be read.") }
+
+fn read_export_at(s: str) -> ExportAt fails { norma.core.Fault } {
+    let parts: Vec<str> = [p.clone() for p in s.split(".")]
+    if parts.len() != 5 || parts[0] != "1" || (parts[1] != "0" && parts[1] != "1") { fail bad_cursor() }
+    let phase = try { std.num.parse_u64(parts[2])? } catch { _ => fail bad_cursor() }
+    if phase > 2 { fail bad_cursor() }
+    let after: Option<u64> = .None
+    if !parts[3].is_empty() {
+        let n = try { std.num.parse_u64(parts[3])? } catch { _ => fail bad_cursor() }
+        if n >= norma.core.SET_RECORDS_MAX { fail bad_cursor() }
+        after = .Some(n)
+    }
+    let selection = try { std.text.from_utf8_slice(std.enc.base64_decode_vec(std.bytes.of_str(parts[4]), .UrlNoPad)?)? } catch { _ => fail bad_cursor() }
+    ExportAt { selection, vectors: parts[1] == "1", phase, after }
+}
+
+fn start_export(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots, norma.core.Timer } fails { norma.core.Fault } {
+    c.needs(.Snapshot)?
+    let m = place(d)?.members(d, ["request_id", "branch", "snapshot", "kinds", "types", "filter", "include_vectors", "expires_in_s"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let _ = read_selection(m, d)?
+    let first = ExportAt { selection: selection_text(m, d)?, vectors: flag(m, d, "include_vectors", false)?, phase: 0, after: .None }
+    let life: u64 = match m.take(d, "expires_in_s") { .Some(p) => p.count(d)?, .None => 3600 }
+    if life < 1 || life > 604_800 { fail wrong(.LimitExceeded, "expires_in_s", "1 second to 7 days") }
+    let export = ""
+    let kept: norma.core.Retained = if m.take(d, "snapshot") is .Some(p) {
+        if m.take(d, "branch") is .Some(b) { fail wrong(.BadRequest, b.path, "not together with \"snapshot\"") }
+        let name = p.name(d)?
+        export = "$GIVEN$name"
+        on_root(ns, norma.query.ReadAt {}) { r => try kept_named(r, name) }?
+    } else {
+        let branch: str = match m.take(d, "branch") { .Some(p) => p.name(d)?, .None => "main" }
+        let mark = norma.core.Digest.of(std.bytes.of_str(request.text))
+        let name = "$OWN${norma.core.Id128 { hi: mark.hi, lo: mark.lo }.to_hex()}"
+        export = name.clone()
+        let r = command(ns, c, request, .Retain { name: name.clone(), branch, expires: .Some(norma.core.Timer.wall_ns() + life.to_i64() * 1_000_000_000) })?
+        on_root(ns, after(r.seq)) { root => try kept_named(root, name) }?
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("export", export)
+    put_ref(mut w, on_snapshot(ns, norma.query.ReadAt { snapshot: .Some(kept.name.clone()) }, READ_MS) { s, _ => .Ok(s.reference()) }?)
+    w.field_str("cursor", first.text())
+    put_time(mut w, "expires_at", kept.expires)
+    w.end_object()
+    json(201, move w)
+}
+
+priv fn kept_named(r: norma.core.Root, name: str) -> norma.core.Retained fails { norma.core.Fault } {
+    for s in r.retained.here() { if s.name == name { return s.clone() } }
+    fail norma.core.Fault.of(.SnapshotNotFound, "no snapshot has this name")
+}
+
+priv fn snapshot_of(export: str) -> str fails { norma.core.Fault } {
+    if export.starts_with(GIVEN) { return export[GIVEN.len()..].clone() }
+    if export.starts_with(OWN) { return export.clone() }
+    fail norma.core.Fault.of(.NotFound, "there is no such export")
+}
+
+priv fn fill(s: norma.query.Snapshot, c: Caller, move at: ExportAt, max: u64, deadline: norma.core.Deadline) -> (str, Option<ExportAt>)
+    needs { norma.core.Ontologies, norma.core.RecordIndex, norma.core.TextIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let raw = std.bytes.of_str(at.selection)
+    let whole = try { read_selection(place(raw)?.members(raw, ["types", "kinds", "filter"])?, raw)? } catch { norma.core.Fault { .. } => fail bad_cursor() }
+    let include = norma.query.Include { vectors: at.vectors }
+    let out = ""
+    while at.phase < 3 {
+        let kinds = norma.query.Kinds { entity: at.phase == 0 && whole.kinds.entity, passage: at.phase == 1 && whole.kinds.passage, relation: at.phase == 2 && whole.kinds.relation }
+        if !kinds.entity && !kinds.passage && !kinds.relation { at.phase += 1; at.after = .None; continue }
+        let x = norma.query.Selection { kinds, ..whole.clone() }
+        let after: Option<norma.core.RecNo> = match at.after { .Some(n) => .Some(norma.core.RecNo.of(n)), .None => .None }
+        let page = norma.query.list(s, c.groups.clone(), x, after, STEP, at.vectors, deadline)?
+        for i in 0..page.records.len() {
+            let line = record_json(page.records[i], include)
+            if !out.is_empty() && out.len() + line.len() + 1 > max { return (out, .Some(move at)) }
+            out.push(line)
+            out.push("\n")
+            at.after = .Some(page.numbers[i].n)
+        }
+        match page.next { .Some(r) => at.after = .Some(r.n), .None => { at.phase += 1; at.after = .None } }
+    }
+    (out, .None)
+}
+
+fn export_page(ns: str, c: Caller, export: str, query: [u8]) -> http.Response
+    needs {
+        norma.query.Snapshots, norma.core.Ontologies, norma.core.RecordIndex, norma.core.TextIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks,
+    }
+    fails { norma.core.Fault }
+{
+    let known: Vec<str> = ["cursor", "max_bytes"]
+    let p = Params.read(query, known)?
+    let at = read_export_at(p.must("cursor")?)?
+    let max = p.count("max_bytes")? ?? PAGE_BYTES
+    if max < 1 || max > PAGE_BYTES_MAX { fail wrong(.LimitExceeded, "max_bytes", "1 to 8,388,608") }
+    let name = snapshot_of(export)?
+    let got: Result<(str, Option<ExportAt>), norma.core.Fault> = try on_snapshot(ns, norma.query.ReadAt { snapshot: .Some(name) }, EXPORT_MS) { s, deadline => try fill(s, c, at.clone(), max, deadline) }
+    let (body, next) = match move got {
+        .Ok(x) => x,
+        .Err(f) => { if f.code == .SnapshotNotFound { fail norma.core.Fault.of(.ExportExpired, "This export has ended. Start a new one.") }; fail f },
+    }
+    let r = http.Response.text(200, body).with_content_type("application/x-ndjson")
+    match next { .Some(n) => r.with_header("X-Norma-Next-Cursor", n.text()), .None => r }
+}
+
+priv const EXPORT_MS: u64 = 30_000
+
+fn drop_export(ns: str, c: Caller, export: str, query: [u8]) -> http.Response needs { norma.core.Writer, norma.core.Timer } fails { norma.core.Fault } {
+    let known: Vec<str> = ["request_id"]
+    let p = Params.read(query, known)?
+    let name = snapshot_of(export)?
+    if export.starts_with(GIVEN) { return http.Response.no_content() }
+    let request = match p.get("request_id") { .Some(r) => request_id(r, "request_id")?, .None => request_id("drop-${norma.core.Timer.random().to_hex()}", "request_id")? }
+    try { let _ = command(ns, c, request, .Release { name })? } catch { norma.core.Fault { code, message, .. } => { if code != .SnapshotNotFound { fail norma.core.Fault.of(code, message) } } }
+    http.Response.no_content()
+}
