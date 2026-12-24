@@ -181,7 +181,8 @@ priv fn PurgeWork.rewrite(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norm
         w.rewrite_manifest(ns, r, p, recs, ref, m, parts, mut c)?
         return true
     }
-    // Everything that the root reaches is clean. Backups made since the purge began may not be.
+    // Everything that the root's own snapshots reach is clean. Its backups aren't, so they go now, and
+    // the writer makes a new one.
     if w.loose.len() > 0 {
         norma.core.WriterUploads.drop(ns, w.loose)
         w.loose = []
@@ -334,6 +335,8 @@ priv fn PurgeWork.wait(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.c
     let same = open == w.waiting_for
     w.waiting_for = open.clone()
     if open.len() > 0 { return !same }
+    // No copy of a root from before the purge is left, so nothing can need the mark, and it names the IDs.
+    norma.core.ObjectStore.delete(mark_key(ns, p.no))?
     let q = p.clone()
     q.stage = if p.declared.len() > 0 { .Declared } else { .Complete }
     q.completed = .Some(norma.core.Timer.wall_ns())

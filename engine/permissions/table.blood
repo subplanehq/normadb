@@ -84,8 +84,8 @@ priv fn invert(l: Lists, groups: u64) -> Index {
     let total: u32 = 0
     for g in 0..groups {
         next[g] = total
-        // As a list it would take more memory than a bitmap: 64 bits a word against 32 bits an entry.
-        if count[g].to_u64() > words * 2 { dense[g] = n; n += 1 } else { total += count[g] }
+        // A bitmap takes up to twice the memory of such a list, but is faster to add up.
+        if count[g].to_u64() > words { dense[g] = n; n += 1 } else { total += count[g] }
         few.at.push(total)
     }
     few.items = Vec.filled(total.to_u64(), 0)
