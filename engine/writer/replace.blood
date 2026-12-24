@@ -14,16 +14,13 @@ pub enum Settled {
     /// Someone else's root is there. The write never lands from now on, but it may have landed just
     /// before that root replaced it, so nobody may be told that it failed.
     Replaced { root: norma.core.Object }
-    /// The root is gone. No protocol step does that, so it is damage from outside.
     Vanished
-    /// Still open after `tries` attempts. Call again with the same bytes: `was` is unchanged.
     Open { detail: str }
 }
 
 const FIRST_PAUSE_NS: i64 = 10_000_000
 const LONGEST_PAUSE_NS: i64 = 1_000_000_000
 
-/// Replaces the root whose etag is `was` by `bytes`, or creates it if `was` is `None`.
 pub fn replace_root(key: str, bytes: [u8], was: Option<str>, tries: u64) -> Settled
     needs { norma.core.ObjectStore, norma.core.Timer }
     requires tries > 0 {
@@ -42,7 +39,6 @@ pub fn replace_root(key: str, bytes: [u8], was: Option<str>, tries: u64) -> Sett
                 .Err(e) => {
                     detail = why(e)
                     write = false
-                    // A lost race shows at once, so only an unclear answer is worth a pause.
                     if e is .Refused { continue }
                 },
             }

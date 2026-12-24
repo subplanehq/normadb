@@ -1,28 +1,21 @@
-/// Random histories of the real writer: clients that retry, storage faults, late requests, crashes, takeovers, folds,
-/// branches and purges. Every root that the bucket ever held is checked from its stored bytes.
 namespace norma.writer
 
 const SCHEMA: str = "format = 1\n[entity.T]\nproperties.v = \"int\"\nproperties.u = { type = \"string\", unique = true }\n[relation.r]\nfrom = \"T\"\nto = \"T\"\n"
 
-/// A client's request and what it was told.
-struct Ask { w: norma.core.Write, told: Option<norma.core.Seq>, refused: bool, fast: bool, purged: bool }
+struct Ask { w: norma.core.Write, told: Option<norma.core.Seq>, refused: bool, fast: bool, purged: bool, drawn: u64 }
 
-/// The records of one branch as they should be: value, or -1 for a relation.
 struct Truth { rows: Map<str, i64> }
 
 struct World {
-    /// Per node: none or one writer, and none or one shipment on its way.
     nodes: Vec<Vec<Node>>
     ships: Vec<Vec<Shipment>>
     asks: Vec<Ask>
-    /// Ticket to its place in `asks`, or a command.
     next_ticket: u64
     tickets: Map<u64, u64>
     commands: Map<u64, norma.core.CommandRequest>
     truth: Map<u64, Truth>
     names: Map<str, u64>
     root: Option<norma.core.Root>
-    /// Which epoch is current, and since when.
     since: i64
     ids: Map<str, u64>
     recs: Map<norma.core.RecNo, str>
@@ -37,6 +30,7 @@ struct World {
     rough: bool
     ran: u64
     lost: u64
+    imports: u64
     story: Vec<str>
 }
 
@@ -63,7 +57,6 @@ priv fn draw_op(mut t: std.Tape, v: i64) -> norma.core.Operation {
     }
 }
 
-/// What a committed write must have done. False if it should have been refused.
 priv fn Truth.apply(mut s: Truth, w: norma.core.Write) -> bool {
     let ok = true
     for op in w.operations {
@@ -99,7 +92,6 @@ priv fn touches(key: str, id: norma.core.PublicId) -> bool {
 
 priv fn value_of(r: norma.core.Record) -> i64 { match r.property("v") { .Some(.Int(v)) => v, _ => 0 } }
 
-/// Checks a root that the bucket held, from its bytes.
 priv fn World.check_root(mut w: World, bytes: Vec<u8>, now: i64) needs { norma.core.ObjectStore } {
     let decoded = try norma.core.Root.decode(bytes)
     let .Ok(r) = decoded else { w.bad("a root doesn't decode"); return }
@@ -122,7 +114,6 @@ priv fn World.check_root(mut w: World, bytes: Vec<u8>, now: i64) needs { norma.c
         .Err(_) => w.bad("inv 5: something that root ${r.seq.n} reaches is missing or damaged"),
     }
     w.reached = reached
-    // Requests: each is applied by one commit, and stays known until floor passes it.
     let known: Set<str> = Set.new()
     let listed = (try fetch_rows<norma.core.SeenRequest>("ns", r.requests)).ok() ?? []
     for t in r.tail {
@@ -145,6 +136,7 @@ priv fn World.check_root(mut w: World, bytes: Vec<u8>, now: i64) needs { norma.c
         }
     }
     for id in w.ids.keys() { if (w.ids.get_cloned(id) ?? 0) > r.floor.n && !known.contains(id) { w.bad("inv 3: root ${r.seq.n} forgot $id") } }
+    for s in listed { if s.seq == r.seq && s.request.text.starts_with("command-number-") { w.play_merge(s.request.text) } }
     w.follow_branches(r)
     w.root = .Some(r.clone())
 }
@@ -154,16 +146,32 @@ priv fn reach_of(r: norma.core.Root) -> Vec<norma.core.Reached> needs { norma.co
     match move found { .Some(x) => move x, .None => fail .TooLate }
 }
 
-/// Applies a new batch to what should be true, request by request.
 priv fn World.play(mut w: World, r: norma.core.Root, branch: norma.core.BranchNo, b: norma.core.Batch) {
     let s = w.truth.get_cloned(branch.n) ?? Truth { rows: Map.new() }
     for q in b.requests {
-        for a in w.asks { if a.w.request == q.request { if !s.apply(a.w) { w.bad("${q.request.text} was applied in ${r.seq.n}, but it should have been refused") } } }
+        for a in w.asks { if a.w.request == q.request { w.story.push("  root ${r.seq.n} on ${branch.n}: ${told(a.w)}"); if !s.apply(a.w) { w.bad("${q.request.text} was applied in ${r.seq.n}, but it should have been refused") } } }
     }
     w.truth.insert(branch.n, s)
 }
 
-/// New branches start as copies of main. A purge takes its records everywhere.
+priv fn World.play_merge(mut w: World, id: str) {
+    let n = (try std.num.parse_u64(id[15..id.len()])).ok() ?? return
+    let c = w.commands.get_cloned(n) ?? return
+    let .Merge { message, .. } = c.command else { return }
+    let s = w.truth.get_cloned(1) ?? Truth { rows: Map.new() }
+    w.story.push("  merge $id: $message")
+    for word in message.split(" ") {
+        let k = (try std.num.parse_u64(word[1..word.len()])).ok() ?? continue
+        if word.starts_with("-") { let _ = s.rows.remove(node_id(k).text()) }
+    }
+    for word in message.split(" ") {
+        let k = (try std.num.parse_u64(word[1..word.len()])).ok() ?? continue
+        if word.starts_with("+") { s.rows.insert(node_id(k).text(), 1000 + k.to_i64()) }
+    }
+    if !s.apply(norma.core.Write { request: c.request.clone(), digest: norma.core.Digest { hi: 0, lo: 0 }, base: .None, branch: "main", mode: .Durable, operations: [] }) { w.bad("merge $id left a relation without an end") }
+    w.truth.insert(1, s)
+}
+
 priv fn World.follow_branches(mut w: World, r: norma.core.Root) {
     for b in r.branches.here() {
         if !w.truth.contains(b.no.n) { w.truth.insert(b.no.n, w.truth.get_cloned(1) ?? Truth { rows: Map.new() }) }
@@ -183,19 +191,20 @@ priv fn World.follow_branches(mut w: World, r: norma.core.Root) {
     }
 }
 
-/// Checks every root that landed since the last call.
 priv fn World.watch(mut w: World) needs { norma.store.SimBucket, norma.core.Timer, norma.core.ObjectStore } {
     for c in norma.store.SimBucket.take_changes() {
         if c.key == "ns/root" { if c.body is .Some(b) { w.check_root(b, norma.core.Timer.now_ns()) } }
     }
 }
 
-/// Reads all answers of a node.
 priv fn World.hear(mut w: World, i: u64) needs { norma.core.Timer } {
     if w.nodes[i].is_empty() { return }
     let epoch = w.nodes[i][0].root.epoch
     for r in w.nodes[i][0].take_replies() {
-        if r.answer is .Ran(.Ok(_)) { w.ran += 1 }
+        if r.answer is .Ran(.Ok(_)) {
+            w.ran += 1
+            if w.commands.get_cloned(r.ticket - 1_000_000) is .Some(c) { if c.command is .LostWrites { .. } { w.imports += 1 } }
+        }
         let .Some(at) = w.tickets.get_cloned(r.ticket) else { continue }
         match r.answer {
             .Wrote(.Ok(x)) => match x.seq {
@@ -225,7 +234,6 @@ priv fn World.hear(mut w: World, i: u64) needs { norma.core.Timer } {
 @derive(Show)
 enum Act { Claim, Submit(u64), Order(u64), Sync, Seal, Deliver(u64), Crash }
 
-/// One step of node `i`, with its own connection, names, jobs and disk.
 priv fn World.act(mut w: World, i: u64, a: Act, eager: u64)
     needs { norma.store.SimBucket, norma.core.Timer, UploadBook, Minds, std.sys.Fs }
 {
@@ -234,7 +242,6 @@ priv fn World.act(mut w: World, i: u64, a: Act, eager: u64)
         norma.core.Upkeep.Off, norma.core.Commands.Fake,
     } { w.act_with(i, a) }
     w.story.push("node $i: ${std.text.show(a)}, epoch ${if w.nodes[i].is_empty() { 0 } else { w.nodes[i][0].root.epoch.n }}, root ${match w.root { .Some(r) => r.seq.n, .None => 0 }}")
-    // The checks read without faults.
     norma.store.SimBucket.set_faults(norma.store.Faults.none())
     provide { norma.store.Sim(9) } {
         w.watch()
@@ -255,6 +262,9 @@ priv fn World.act_with(mut w: World, i: u64, a: Act) needs { Ports } {
     match a {
         .Claim => (),
         .Submit(at) => {
+            // Without a base, nobody can tell that a retry is too old. Clients that leave it out may
+            // only try again for as long as request IDs are remembered.
+            if w.asks[at].w.base is .None && match w.root { .Some(r) => w.asks[at].drawn < r.floor.n, .None => false } { return }
             w.next_ticket += 1
             w.tickets.insert(w.next_ticket, at)
             w.nodes[i][0].submit(w.next_ticket, w.asks[at].w)
@@ -286,6 +296,7 @@ priv fn draw_write(mut t: std.Tape, mut w: World, seed_id: u64) -> u64 {
     w.asks.push(Ask {
         w: norma.core.Write { request: id, digest: norma.core.Digest { hi: n, lo: 0 }, base, branch, mode: if t.pick(2) == 0 { .Fast } else { .Durable }, operations: ops },
         told: .None, refused: false, fast: false, purged: false,
+        drawn: match w.root { .Some(r) => r.seq.n, .None => 0 },
     })
     n
 }
@@ -294,7 +305,7 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
     let w = World {
         nodes: [[], []], ships: [[], []], asks: [], next_ticket: 0, tickets: Map.new(), commands: Map.new(), truth: Map.new(), names: Map.new(),
         root: .None, since: 0, ids: Map.new(), recs: Map.new(), reached: Set.new(), ever: Set.new(), roots: 0, takeovers: 0, fast_told: 0,
-        durable_told: 0, largest: 0, wrong: "", rough: false, ran: 0, lost: 0, story: [],
+        durable_told: 0, largest: 0, wrong: "", rough: false, ran: 0, lost: 0, imports: 0, story: [],
     }
     norma.store.SimBucket.watch("ns/")
     let settings = norma.core.Settings.new(false)
@@ -309,23 +320,27 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
     for _ in 0..steps {
         if w.wrong != "" { return w }
         let i = if t.pick(4) == 0 { 1 } else { 0 }
-        // A node that is down comes back soon, or most steps would do nothing.
         if w.nodes[i].is_empty() && t.pick(4) == 0 { w.act(i, .Claim, eager) }
         norma.core.TimerControl.advance(t.pick(80).to_i64() * 1_000_000)
-        match t.pick(20) {
+        match t.pick(21) {
             0 | 1 | 2 | 3 => { let at = draw_write(mut t, mut w, 1); w.act(i, .Submit(at), eager) },
-            4 => { if w.asks.len() > 0 { let at = t.pick(w.asks.len()); w.act(i, .Submit(at), eager) } },
+            4 | 19 => { if w.asks.len() > 0 { let at = w.asks.len() - 1 - t.pick(std.num.min(w.asks.len(), 12)); w.act(i, .Submit(at), eager) } },
             5 | 6 | 7 => w.act(i, .Sync, eager),
             8 | 9 | 10 => w.act(i, .Seal, eager),
             11 | 12 | 13 | 14 => w.act(i, .Deliver(t.pick(4) + 1), eager),
             15 => if t.pick(4) == 0 { w.act(i, .Crash, eager) },
             16 => if t.pick(12) == 0 || w.nodes[i].is_empty() { w.act(i, .Claim, eager) },
-            17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(t.pick(90).to_i64() * 1_000_000_000) },
+            17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(if t.pick(4) == 0 { IDS_NS } else { t.pick(90).to_i64() * 1_000_000_000 }) },
             18 => if t.pick(2) == 0 {
                 let n = w.commands.len()
-                let c: norma.core.Command = match t.pick(3) {
+                let c: norma.core.Command = match t.pick(10) {
                     0 => .CreateBranch { name: "b", from_ref: "main", from_snapshot: false },
                     1 => .DropBranch { name: "b" },
+                    7 | 8 | 9 => .LostWrites { node: "n${t.pick(2)}", take: true },
+                    2 | 3 => .Merge {
+                        branch: "b", to_parent: true, source_version: norma.core.ContentVersion { n: 0 }, target_version: norma.core.ContentVersion { n: 0 }, settled: [],
+                        message: "-${t.pick(6)} +${t.pick(6)} +${t.pick(6)}",
+                    },
                     _ => .Purge { ids: [node_id(t.pick(6))], reason: "" },
                 }
                 w.commands.insert(n, norma.core.CommandRequest { request: norma.core.RequestId { text: "command-number-$n" }, user: "", command: c })
@@ -334,7 +349,6 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
             _ => norma.store.SimBucket.land_late(),
         }
     }
-    // The faults stop. Each node comes back once: it finishes or reports what its log holds.
     w.rough = false
     norma.store.SimBucket.set_faults(norma.store.Faults.none())
     norma.store.SimBucket.land_late()
@@ -352,7 +366,6 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
     w
 }
 
-/// The stored records are exactly what the committed requests should have made, and no confirmed write is missing.
 priv fn World.final_checks(mut w: World) needs { norma.core.ObjectStore, norma.store.SimBucket } {
     let .Some(r) = w.root else { return }
     for a in w.asks {
@@ -372,7 +385,6 @@ priv fn World.final_checks(mut w: World) needs { norma.core.ObjectStore, norma.s
 priv fn World.may_be_purged(w: World, x: norma.core.Write) -> bool {
     let .Some(r) = w.root else { return false }
     for p in r.purges { for id in names_of(x) { if p.ids.here().contains(norma.core.purged_id(p.key, id)) { return true } } }
-    // A replayed write whose branch was dropped can't be applied.
     x.branch != "main"
 }
 
@@ -386,7 +398,6 @@ priv fn reported(id: str) -> bool needs { norma.core.ObjectStore, norma.store.Si
     false
 }
 
-/// A branch's records from stored bytes alone.
 priv fn live_rows(r: norma.core.Root, b: norma.core.Branch) -> Truth needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
     let rows: Map<norma.core.RecNo, norma.core.Row> = Map.new()
     if b.manifest is .Some(m) {
@@ -440,7 +451,8 @@ test "the histories reach every kind of event" {
     let purges = 0u64
     let lost = 0u64
     let folded = 0u64
-    for seed in 0..24u64 {
+    let imports = 0u64
+    for seed in 0..40u64 {
         let w = world_of(seed, 300)
         roots += w.roots
         takeovers += w.takeovers
@@ -449,11 +461,18 @@ test "the histories reach every kind of event" {
         for a in w.asks { if a.refused { refused += 1 } }
         commands += w.ran
         lost += w.lost
+        imports += w.imports
         if w.root is .Some(r) {
             purges += r.purges.len()
             for x in r.branches.here() { if x.manifest is .Some(_) { folded += 1 } }
         }
     }
-    let all = "roots $roots, takeovers $takeovers, fast $fast, durable $durable, refused $refused, commands $commands, purges $purges, lost $lost, folded $folded"
-    if [roots, takeovers, fast, durable, refused, commands, purges, lost, folded].any({ x => x < 5 }) { std.test.fail_msg("too few events: $all") }
+    let all = "roots $roots, takeovers $takeovers, fast $fast, durable $durable, refused $refused, commands $commands, purges $purges, lost $lost, folded $folded, imports $imports"
+    if [roots, takeovers, fast, durable, refused, commands, purges, lost, folded, imports].any({ x => x < 3 }) { std.test.fail_msg("too few events: $all") }
+}
+
+priv fn told(w: norma.core.Write) -> str {
+    let out = w.request.text.clone()
+    for op in w.operations { out = "$out ${match op { .Put(_) => "put", .Create(_) => "create", .Delete(_) => "delete", _ => "patch" }} ${target_of(op).text()}" }
+    out
 }

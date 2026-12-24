@@ -1,20 +1,12 @@
-/// Turns a write request into rows, checked against the newest accepted state of its branch. Either
-/// all of its operations go into the overlay, or none.
 namespace norma.writer
 
-/// A write that is accepted and waits for its commit.
 pub struct Accepted {
-    /// The last state of each record that the write touched.
     pub rows: Vec<norma.core.Row>
-    /// Size of `rows` as they are stored.
     pub bytes: u64
-    /// One per operation.
     pub ids: Vec<norma.core.PublicId>
-    /// Record numbers from here on are free.
     pub next_record: u64
 }
 
-/// The parts of the writer's state that a write is checked against.
 @derive(Copy)
 pub struct Ground {
     pub folded: view Folded
@@ -24,7 +16,6 @@ pub struct Ground {
     pub next_record: u64
 }
 
-/// The record that an operation is about.
 pub fn target_of(op: norma.core.Operation) -> norma.core.PublicId {
     match op {
         .Put(r) | .Create(r) => r.id.clone(),
@@ -33,7 +24,6 @@ pub fn target_of(op: norma.core.Operation) -> norma.core.PublicId {
     }
 }
 
-/// Every record whose state decides whether the operation is allowed.
 priv fn mentions(op: norma.core.Operation) -> Vec<norma.core.PublicId> {
     let out: Vec<norma.core.PublicId> = [target_of(op)]
     if op is .Combine { into_id, .. } { out.push(into_id.clone()) }
@@ -44,7 +34,6 @@ priv fn mentions(op: norma.core.Operation) -> Vec<norma.core.PublicId> {
     out
 }
 
-/// All records that the write names, each once.
 pub fn names_of(w: norma.core.Write) -> Vec<norma.core.PublicId> {
     let seen: Set<norma.core.PublicId> = Set.new()
     for op in w.operations { for id in mentions(op) { let _ = seen.insert(id.clone()) } }
@@ -53,7 +42,6 @@ pub fn names_of(w: norma.core.Write) -> Vec<norma.core.PublicId> {
 
 priv struct Work {
     rows: Vec<norma.core.Row>
-    /// Record number to its place in `rows`.
     at: Map<norma.core.RecNo, u64>
     touched: Vec<norma.ontology.Touched>
     bad: Vec<norma.core.Violation>
@@ -78,14 +66,12 @@ priv fn violation(op: u32, id: norma.core.PublicId, rule: str, message: str, fie
     norma.core.Violation { operation: .Some(op), id: id.clone(), rule: rule.clone(), message: message.clone(), field: field.clone() }
 }
 
-/// Checks the write and puts its rows on top of `o`. After a failure `o` is as it was.
 pub fn admit(mut o: Overlay, g: Ground, w: norma.core.Write, max_bytes: u64) -> Accepted needs { Lookups } fails { norma.core.Fault }
     ensures { a => a.ids.len() == w.operations.len() && a.next_record >= g.next_record }
 {
     let k = Work { rows: [], at: Map.new(), touched: [], bad: [], exists: false, undo: Undo.new(), next_record: g.next_record }
     let done = try { admit_all(mut o, g, w, mut k)? }
     if done is .Ok(_) && k.bad.is_empty() {
-        // A record that this write both made and deleted leaves nothing to store.
         let rows = [r.clone() for r in k.rows if r.record is .Some(_) || r.rec.n < g.next_record]
         let bytes = packed_len<Vec<norma.core.Row>>(rows)
         if bytes <= max_bytes {
@@ -120,7 +106,10 @@ priv fn admit_all(mut o: Overlay, g: Ground, w: norma.core.Write, mut k: Work) n
     }
     for i in 0..w.operations.len() { apply(mut o, g, cache, w.operations[i], i.to_u32(), mut k)? }
     if !k.bad.is_empty() { return }
-    // Ends may have been put after the relation, so their numbers are looked up last.
+    settle(mut o, g, cache, mut k)?
+}
+
+priv fn settle(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<Found>>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
     for i in 0..k.rows.len() {
         let r = k.rows[i].clone()
         let .Relation { no, .. } = r.type_no else { continue }
@@ -128,7 +117,6 @@ priv fn admit_all(mut o: Overlay, g: Ground, w: norma.core.Write, mut k: Work) n
         let .Relation(key) = record.body else { continue }
         let scene = Scene { overlay: o, folded: g.folded, purges: g.purges, cache }
         let ends = index_fault(try scene.find_many([key.source.clone(), key.destination.clone()]))?
-        // A missing end is a violation, which the check below reports.
         if ends[0] is .Some(a) && ends[1] is .Some(b) {
             let t: norma.core.RowType = .Relation { no, source: a.rec, destination: b.rec }
             k.rows[i].type_no = t
@@ -161,14 +149,13 @@ priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<
             store(mut o, g, old, r, n, mut k)
         },
         .Delete(_) => {
-            let .Some(f) = old else { return }
             let links: Vec<norma.core.PublicId> = []
             if !id.is_relation() { links = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.links(id))? }
             for x in links {
                 let found = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(x))?
                 if found is .Some(l) { drop_row(mut o, g, l, n, mut k) }
             }
-            drop_row(mut o, g, f, n, mut k)
+            if old is .Some(f) { drop_row(mut o, g, f, n, mut k) }
         },
         .Combine { into_id, .. } => {
             let .Some(f) = old else { fail missing(id) }
@@ -194,7 +181,6 @@ priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<
 
 priv fn missing(id: norma.core.PublicId) -> norma.core.Fault { norma.core.Fault.of(.NotFound, "${id.text()} doesn't exist") }
 
-/// Stores a whole record. A combined entity stays combined until that is undone.
 priv fn store(mut o: Overlay, g: Ground, old: Option<Found>, new: norma.core.Record, n: u32, mut k: Work) {
     let r = new.clone()
     r.same_as = if old is .Some(f) { f.record.same_as.clone() } else { .None }
@@ -230,7 +216,6 @@ priv fn store_as(mut o: Overlay, g: Ground, old: Option<Found>, new: norma.core.
     k.put(mut o, norma.core.Row { rec, id: r.id.clone(), type_no, acl, record: .Some(r) }, n)
 }
 
-/// The row of a delete keeps the access list that the record had.
 priv fn drop_row(mut o: Overlay, g: Ground, f: Found, n: u32, mut k: Work) {
     let id = f.record.id.clone()
     let ontology = g.folded.ontology
@@ -274,7 +259,6 @@ priv fn check_vectors(s: norma.core.Settings, r: norma.core.Record, n: u32, mut 
 
 priv fn wrong_field(name: str) -> norma.core.Fault { norma.core.Fault { code: .BadRequest, message: "this record can't have the field $name", field: name.clone(), violations: [] } }
 
-/// Replaces one field, as a patch does.
 pub fn set_field(mut r: norma.core.Record, f: norma.core.Field) fails { norma.core.Fault } {
     match f {
         .Property(p) => {
@@ -319,7 +303,6 @@ pub fn set_field(mut r: norma.core.Record, f: norma.core.Field) fails { norma.co
     }
 }
 
-/// Clears one field, as a patch does. Names are those of the API.
 pub fn unset_field(mut r: norma.core.Record, name: str) fails { norma.core.Fault } {
     if name.starts_with("properties.") {
         let p = name[11..name.len()].clone()

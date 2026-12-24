@@ -1,23 +1,15 @@
-/// The rows of one branch that aren't folded yet: committed, on their way, or still queued. It answers
-/// for a record before the folded parts do.
 namespace norma.writer
 
-/// `seq` is 0 until a commit takes the row.
 priv struct Held { row: norma.core.Row, seq: u64 }
 
 pub struct Overlay {
     priv rows: Map<norma.core.PublicId, Held>
-    /// Every record number with a row here, and the commit of the last one. A record that was deleted
-    /// and created again has two numbers.
     priv recs: Map<norma.core.RecNo, (u64, bool)>
-    /// Live relations at each end.
     priv links: Map<norma.core.PublicId, Vec<norma.core.PublicId>>
-    /// Live records by property and value, for uniqueness rules.
     priv values: Map<str, Vec<norma.core.PublicId>>
     priv marks: norma.core.TailAcls
 }
 
-/// What to put back if a write is refused.
 pub struct Undo {
     priv rows: Vec<(norma.core.PublicId, Option<Held>)>
     priv recs: Vec<(norma.core.RecNo, Option<(u64, bool)>)>
@@ -29,24 +21,27 @@ pub fn Overlay.new() -> Overlay { Overlay { rows: Map.new(), recs: Map.new(), li
 
 pub fn Overlay.len(o: Overlay) -> u64 { o.rows.len() }
 
-/// The newest row of a record here. Its `record` is `None` if it was deleted.
 pub fn Overlay.find(o: Overlay, id: norma.core.PublicId) -> Option<view norma.core.Row> {
     let .Some(h) = o.rows.get_view(id) else { return .None }
     .Some(h.row)
 }
 
-/// Live relations here that start or end at `id`.
 pub fn Overlay.links(o: Overlay, id: norma.core.PublicId) -> Vec<norma.core.PublicId> { o.links.get_cloned(id) ?? [] }
 
-/// Whether the folded row of this record is out of date.
+pub fn Overlay.live(o: Overlay, want: view norma.core.Record -> bool) -> Vec<norma.core.PublicId> {
+    let out: Vec<norma.core.PublicId> = []
+    for id in o.rows.keys() {
+        if o.rows.get_view(id) is .Some(h) { if h.row.record is .Some(r) { if want(r) { out.push(id.clone()) } } }
+    }
+    out
+}
+
 pub fn Overlay.replaces(o: Overlay, rec: norma.core.RecNo) -> bool { o.recs.contains(rec) }
 
-/// The same for index scans: deleted records are absent, and changed ones are marked as in the tail.
 pub fn Overlay.marks(o: Overlay) -> view norma.core.TailAcls from { o } { o.marks }
 
 priv fn value_key(name: str, value: norma.core.Value) -> str { "$name=${std.text.show(value)}" }
 
-/// The keys of a property. Uniqueness counts item by item, so a list has one for each item.
 priv fn value_keys(p: norma.core.Property) -> Set<str> {
     let out: Set<str> = Set.new()
     match p.value {
@@ -61,7 +56,6 @@ priv fn value_keys(p: norma.core.Property) -> Set<str> {
     out
 }
 
-/// Live records here with this property value.
 pub fn Overlay.holders(o: Overlay, name: str, value: norma.core.Value) -> Vec<norma.core.PublicId> {
     o.values.get_cloned(value_key(name, value)) ?? []
 }
@@ -96,7 +90,6 @@ priv fn unindex(mut o: Overlay, r: norma.core.Record) {
 
 priv fn mark(mut o: Overlay, rec: norma.core.RecNo, gone: bool) { o.marks.put(rec, if gone { norma.core.ABSENT } else { norma.core.NOBODY }, true) }
 
-/// Puts a row on top. `undo` gets what it replaced.
 pub fn Overlay.put(mut o: Overlay, row: norma.core.Row, seq: u64, mut undo: Undo) {
     let old = o.rows.remove(row.id)
     if old is .Some(h) { if h.row.record is .Some(r) { unindex(mut o, r) } }
@@ -108,7 +101,6 @@ pub fn Overlay.put(mut o: Overlay, row: norma.core.Row, seq: u64, mut undo: Undo
     o.rows.insert(row.id.clone(), Held { row: row.clone(), seq })
 }
 
-/// Sets a relation's ends once they are known.
 pub fn Overlay.set_type(mut o: Overlay, id: norma.core.PublicId, t: norma.core.RowType) {
     if o.rows.index_of_opt(id) is .Some(i) { o.rows.with_value_mut(i) { mut h => h.row.type_no = t } }
 }
@@ -118,7 +110,6 @@ priv fn remark(mut o: Overlay) {
     for rec in o.recs.keys() { if o.recs.get_cloned(rec) is .Some(x) { mark(mut o, rec, x.1) } }
 }
 
-/// Takes back every `put` that `undo` saw.
 pub fn Overlay.revert(mut o: Overlay, move undo: Undo) {
     while undo.rows.len() > 0 {
         let (id, old) = undo.rows.pop() ?? break
@@ -136,7 +127,6 @@ pub fn Overlay.revert(mut o: Overlay, move undo: Undo) {
     remark(mut o)
 }
 
-/// Commit `seq` takes these rows.
 pub fn Overlay.commit(mut o: Overlay, rows: [norma.core.Row], seq: u64) {
     for r in rows {
         if o.rows.index_of_opt(r.id) is .Some(i) { o.rows.with_value_mut(i) { mut h => if h.seq == 0 && h.row.rec == r.rec && h.row == r { h.seq = seq } } }
@@ -144,7 +134,6 @@ pub fn Overlay.commit(mut o: Overlay, rows: [norma.core.Row], seq: u64) {
     }
 }
 
-/// Keeps only rows whose commit `held` says is still in the tail, and those not committed yet.
 pub fn Overlay.keep(mut o: Overlay, held: Set<u64>, purges: Vec<Tomb>) {
     for id in o.rows.keys() {
         let drop_it = match o.rows.get_view(id) {
@@ -157,7 +146,6 @@ pub fn Overlay.keep(mut o: Overlay, held: Set<u64>, purges: Vec<Tomb>) {
         }
     }
     for rec in o.recs.keys() {
-        // The mark of a purged record may stay: it only says that a folded row doesn't count.
         if o.recs.get_cloned(rec) is .Some(x) { if (x.0 != 0 && !held.contains(x.0)) { let _ = o.recs.remove(rec) } }
     }
     remark(mut o)

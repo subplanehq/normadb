@@ -79,13 +79,6 @@ pub fn engine(c: Config) -> u8
     }
 }
 
-/// Until the writer has its rules for merged rows.
-layer norma.core.Reviews.NotYet: norma.core.Reviews {
-    fn review(_ns: str, _root: norma.core.Root, _branch: str, _to_parent: bool, _settled: [norma.core.Settled]) -> norma.core.Review fails { norma.core.Fault } {
-        fail norma.core.Fault.of(.NotReady, "this version can't review merges yet")
-    }
-}
-
 priv fn run_engine(c: Config, signals: std.sys.SignalWatcher) -> u8
     needs {
         norma.core.ObjectStore, norma.core.Timer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
@@ -99,7 +92,7 @@ priv fn run_engine(c: Config, signals: std.sys.SignalWatcher) -> u8
     // Jobs upload through the writer's book, and the writer's list of pending uploads includes those of jobs.
     // The inner layer replaces the outer one, which the jobs never ask for that list.
     provide { norma.core.Jobs.Off } { provide { norma.core.WriterUploads.Live } { provide { norma.core.Jobs.Live(norma.worker.Tempo {}) } { provide { norma.core.WriterUploads.Live } {
-        provide { norma.lifecycle.Live, norma.core.Commands.Live, norma.writer.Hall.Live, norma.core.Writer.Live(writing), norma.core.Reviews.NotYet } {
+        provide { norma.core.RowRules.Live, norma.lifecycle.Live, norma.core.Commands.Live, norma.writer.Hall.Live, norma.core.Writer.Live(writing), norma.lifecycle.Previews } {
             scope {
                 let writers = fork { norma.writer.run_writers(writing) }
                 let light = fork { work(.Light, done) }

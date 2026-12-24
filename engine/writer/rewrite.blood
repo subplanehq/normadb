@@ -1,0 +1,234 @@
+namespace norma.writer
+
+pub const LANDING_BYTES: u64 = 67_108_864
+pub const LANDING_ROWS: u64 = 200_000
+const VIOLATIONS_MAX: u64 = 1000
+const CHECK_STEP: u64 = 500
+
+priv struct Landing { branch: norma.core.BranchNo, rows: Vec<norma.core.Row>, next_record: u64 }
+
+pub struct Rewritten {
+    pub rows: Vec<norma.core.Row>
+    pub next_record: u64
+    pub violations: Vec<norma.core.Violation>
+    pub ontology: Option<norma.ontology.Ontology>
+    pub counters: norma.core.Counters
+}
+
+@derive(Copy)
+pub struct Around {
+    pub purges: view Vec<Tomb>
+    pub acls: view norma.permissions.AclTable
+    pub settings: view norma.core.Settings
+    pub counters: view norma.core.Counters
+}
+
+priv fn ground(f: Folded, a: Around, next: u64) -> Ground from { f, a } { Ground { folded: f, purges: a.purges, acls: a.acls, settings: a.settings, next_record: next } }
+
+pub fn rewrite(mut o: Overlay, mut f: Folded, a: Around, x: norma.core.Rewrite) -> Rewritten needs { Lookups } fails { norma.core.Fault }
+    ensures { r => r.next_record >= a.counters.next_record }
+{
+    let first = a.counters.next_record
+    let k = Work { rows: [], at: Map.new(), touched: [], bad: [], exists: false, undo: Undo.new(), next_record: first }
+    let out = Rewritten { rows: [], next_record: first, violations: [], ontology: .None, counters: a.counters.to_owned() }
+    // A record that is also put keeps its number, or its relations would point to the old one.
+    let kept: Set<norma.core.PublicId> = Set.new()
+    for r in x.puts { let _ = kept.insert(r.id.clone()) }
+    let gone = [id.clone() for id in x.deletes if !kept.contains(id)]
+    delete_all(mut o, ground(f, a, first), gone, mut k)?
+    if x.schema is .Some(source) {
+        let change = f.ontology.change(source, mut out.counters) catch { e => fail norma.core.Fault.of(.BadRequest, e.render()) }
+        let old = std.mem.replace(mut f.ontology, change.ontology.clone())
+        out.ontology = .Some(change.ontology.clone())
+        let names: Set<str> = Set.new()
+        for t in change.check_types { if old.node(t) is .Some(n) { let _ = names.insert(n.name.clone()) } }
+        for t in change.check_relations { if old.relation(t) is .Some(r) { let _ = names.insert(r.name.clone()) } }
+        let again: Vec<str> = []
+        for p in change.reindex { if old.property(p) is .Some(q) { again.push(q.name.clone()) } }
+        put_all(mut o, ground(f, a, first), x.puts, mut k)?
+        write_again(mut o, ground(f, a, first), again, mut k)?
+        settle(mut o, ground(f, a, first), Map.new(), mut k)?
+        check_present(o, ground(f, a, first), names, mut k)?
+    } else {
+        put_all(mut o, ground(f, a, first), x.puts, mut k)?
+        settle(mut o, ground(f, a, first), Map.new(), mut k)?
+    }
+    out.rows = [r.clone() for r in k.rows if r.record is .Some(_) || r.rec.n < first]
+    out.next_record = k.next_record
+    out.violations = [norma.core.Violation { operation: .None, id: v.id.clone(), rule: v.rule.clone(), message: v.message.clone(), field: v.field.clone() } for v in k.bad]
+    out
+}
+
+priv fn cache_of(o: Overlay, g: Ground, ids: [norma.core.PublicId]) -> Map<norma.core.PublicId, Option<Found>> needs { Lookups } fails { norma.core.Fault } {
+    let cache: Map<norma.core.PublicId, Option<Found>> = Map.new()
+    if g.folded.views.is_empty() { return cache }
+    let none: Map<norma.core.PublicId, Option<Found>> = Map.new()
+    let found = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache: none }.find_many(ids))?
+    let i: u64 = 0
+    for f in move found {
+        cache.insert(ids[i].clone(), move f)
+        i += 1
+    }
+    cache
+}
+
+priv fn delete_all(mut o: Overlay, g: Ground, ids: Vec<norma.core.PublicId>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
+    let cache = cache_of(o, g, ids)?
+    for id in ids {
+        let old = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(id))?
+        if old is .Some(f) { drop_row(mut o, g, f, 0, mut k) }
+    }
+}
+
+priv fn put_all(mut o: Overlay, g: Ground, puts: Vec<norma.core.Record>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
+    let ids = [r.id.clone() for r in puts]
+    let cache = cache_of(o, g, ids)?
+    for r in puts {
+        let old = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(r.id))?
+        store_as(mut o, g, old, r, 0, mut k)
+    }
+}
+
+priv fn present(o: Overlay, g: Ground, f: norma.core.Filter, want: view norma.core.Record -> bool) -> Vec<norma.core.PublicId> needs { Lookups } fails { norma.core.Fault } {
+    let out = o.live(want)
+    let deadline = soon()
+    for v in g.folded.views {
+        let hits = index_fault(try norma.core.TextIndex.filter(v, f, deadline))?
+        let recs = [r for r in hits.to_vec() if !o.replaces(r)]
+        let at: u64 = 0
+        while at < recs.len() {
+            let end = std.num.min(at + CHECK_STEP, recs.len())
+            for r in index_fault(try norma.core.RecordIndex.records(v, recs[at..end], false))? { if r is .Some(x) { out.push(x.id.clone()) } }
+            at = end
+        }
+    }
+    out
+}
+
+priv fn type_name(id: norma.core.PublicId) -> str { if norma.core.RelationKey.of(id) is .Some(k) { k.type_name.clone() } else { id.type_name.clone() } }
+
+priv fn check_present(o: Overlay, g: Ground, names: Set<str>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
+    if names.is_empty() { return }
+    let ids = present(o, g, .In { field: "type", values: [.Text(n.clone()) for n in names.items()] }, { r => names.contains(type_name(r.id)) })?
+    let at: u64 = 0
+    while at < ids.len() && k.bad.len() < VIOLATIONS_MAX {
+        let end = std.num.min(at + CHECK_STEP, ids.len())
+        let cache = cache_of(o, g, ids[at..end])?
+        let touched = [norma.ontology.Touched { id: id.clone(), operation: .None } for id in ids[at..end]]
+        let scene = Scene { overlay: o, folded: g.folded, purges: g.purges, cache }
+        for v in index_fault(try scene.violations(touched))? { k.bad.push(v.clone()) }
+        at = end
+    }
+}
+
+priv fn has_one(r: norma.core.Record, names: Vec<str>) -> bool {
+    for p in r.properties { if names.contains(p.name) { return true } }
+    false
+}
+
+priv fn write_again(mut o: Overlay, g: Ground, names: Vec<str>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
+    if names.is_empty() { return }
+    let f: norma.core.Filter = .Or([.Exists { field: "properties.$n" } for n in names])
+    let ids = present(o, g, f, { r => has_one(r, names) })?
+    if ids.len() > LANDING_ROWS { fail norma.core.Fault.of(.LimitExceeded, "this change needs ${ids.len()} records to be indexed again, and at most $LANDING_ROWS can be in one commit") }
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = std.num.min(at + CHECK_STEP, ids.len())
+        let cache = cache_of(o, g, ids[at..end])?
+        for id in ids[at..end] {
+            let old = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(id))?
+            if old is .Some(x) { if !k.at.contains(x.rec) { store_as(mut o, g, old, x.record, 0, mut k) } }
+        }
+        at = end
+    }
+}
+
+priv struct Planned { change: norma.core.Change, landing: Option<Landing> }
+
+priv fn store_now(ns: str, bytes: [u8]) -> norma.core.ObjectRef needs { UploadBook, norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
+    let .Some(id) = UploadBook.name(ns) else { fail norma.core.Fault.of(.NotWriter, "another node writes this namespace") }
+    // A failed upload may still land later. Nothing refers to its name, so clean-up takes it.
+    if !put_object(id.key(ns), bytes, UPLOAD_TRIES) {
+        UploadBook.settled(ns, [id])
+        fail norma.core.Fault.of(.StorageUnavailable, "an upload didn't finish")
+    }
+    norma.core.ObjectRef.of(id, bytes)
+}
+
+priv fn plan_rewrite(mut n: Node, x: norma.core.Rewrite, change: norma.core.Change) -> Planned needs { Ports } fails { norma.core.Fault } {
+    let .Some(b) = n.root.branch(x.branch) else { fail norma.core.Fault.of(.BranchNotFound, "the branch is gone") }
+    if b.content != x.was { fail norma.core.Fault.of(.VersionChanged, "the branch changed since this was planned") }
+    let branch = b.clone()
+    refresh(mut n)?
+    let at = desk_at(mut n, x.branch)?
+    let done = try rewrite(mut n.overlays[at], mut n.folds[at], Around { purges: n.tombs, acls: n.acls, settings: n.root.settings, counters: n.root.counters }, x)
+    forget_desks(mut n)
+    let r = match move done { .Ok(r) => move r, .Err(f) => fail f }
+    if !r.violations.is_empty() {
+        let first = r.violations[0].message.clone()
+        fail norma.core.Fault { code: .RuleViolation, message: first, violations: r.violations[0..std.num.min(r.violations.len(), 100)].to_vec() }
+    }
+    if r.rows.len() > LANDING_ROWS || packed_len<Vec<norma.core.Row>>(r.rows) > LANDING_BYTES {
+        fail norma.core.Fault.of(.LimitExceeded, "this changes too many records for one commit: at most $LANDING_ROWS, and ${LANDING_BYTES / 1_048_576} MB")
+    }
+    let out = change.clone()
+    if r.ontology is .Some(o) {
+        let edits = deploy(n, branch, o, r.counters, mut out.uploads) catch {
+            f => {
+                UploadBook.settled(n.ns, ids_of(out.uploads))
+                fail f
+            },
+        }
+        // The rest of the change may name the branch's manifest, so the new one comes last.
+        for e in edits { out.edits.push(e.clone()) }
+    }
+    Planned { change: out, landing: if r.rows.is_empty() { .None } else { .Some(Landing { branch: x.branch, rows: r.rows.clone(), next_record: r.next_record }) } }
+}
+
+priv fn deploy(n: Node, b: norma.core.Branch, o: norma.ontology.Ontology, c: norma.core.Counters, mut uploads: Vec<norma.core.ObjectRef>) -> Vec<norma.core.Edit> needs { UploadBook, norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
+    let stored = store_now(n.ns, o.encode())?
+    uploads.push(stored)
+    let m = match b.manifest {
+        .Some(at) => stored_fault(try fetch_as<norma.core.Manifest>(n.ns, .Manifest, at))?,
+        .None => norma.core.Manifest.empty(n.root.settings),
+    }
+    m.ontology = .Some(stored)
+    m.time = norma.core.Timer.wall_ns()
+    let now = store_now(n.ns, norma.core.encode_object<norma.core.Manifest>(.Manifest, m))?
+    uploads.push(now)
+    [
+        .SetSchemaCounters { next_type: c.next_type, next_relation: c.next_relation, next_property: c.next_property },
+        .SetManifest { branch: b.no, was: b.manifest, now, new_content: true },
+    ]
+}
+
+priv fn plan_ontology(mut n: Node, branch: str, base: u64, source: str) -> Planned needs { Ports } fails { norma.core.Fault } {
+    let .Some(b) = n.root.branch_named(branch) else { fail norma.core.Fault.of(.BranchNotFound, "there is no branch $branch") }
+    let x = norma.core.Rewrite { branch: b.no, was: b.content, schema: .Some(source.clone()), puts: [], deletes: [] }
+    let now: u64 = 0
+    if b.manifest is .Some(at) {
+        let m: norma.core.Manifest = stored_fault(try fetch_as<norma.core.Manifest>(n.ns, .Manifest, at))?
+        now = m.ontology_version()
+    }
+    if now != base { fail norma.core.Fault.of(.VersionChanged, "the ontology changed since version $base") }
+    plan_rewrite(mut n, x, norma.core.Change { edits: [], uploads: [] })?
+}
+
+priv fn forget_desks(mut n: Node) {
+    n.desks = []
+    n.overlays = []
+    n.folds = []
+}
+
+pub layer norma.core.RowRules.Live: norma.core.RowRules needs { Lookups, norma.core.ObjectStore } {
+    fn violations(ns: str, root: norma.core.Root, rows: norma.core.Rewrite) -> Vec<norma.core.Violation> fails { norma.core.Fault } { check_rewrite(ns, root, rows)? }
+}
+
+priv fn check_rewrite(ns: str, root: norma.core.Root, x: norma.core.Rewrite) -> Vec<norma.core.Violation> needs { Lookups, norma.core.ObjectStore } fails { norma.core.Fault } {
+    let .Some(b) = root.branch(x.branch) else { fail norma.core.Fault.of(.BranchNotFound, "the branch is gone") }
+    let tombs = load_tombs(ns, root)?
+    let acls = acl_names(ns, root.acl_table)?
+    let folded = stored_fault(try load_folded(ns, b.manifest, root.settings))?
+    let overlay = tail_overlay(ns, root, x.branch, tombs)?
+    rewrite(mut overlay, mut folded, Around { purges: tombs, acls, settings: root.settings, counters: root.counters }, x)?.violations
+}
