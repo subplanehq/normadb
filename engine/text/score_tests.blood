@@ -1,0 +1,40 @@
+namespace norma.text
+
+test "length codes keep the order and round down" {
+    let last: u8 = 0
+    for n in 0..600000 {
+        let len = n.to_u32()
+        let c = length_code(len)
+        assert c >= last
+        if len <= 507904 { assert code_length(c) <= len && (len - code_length(c)) * 16 <= len }
+        last = c
+    }
+    for c in 0..256 { assert length_code(code_length(c.to_u8())).to_u64() == c }
+}
+
+test "a dominating impact never scores lower, for any statistics" (seed: u64, mut t: std.Tape) {
+    let docs = 1 + t.pick(1000000000)
+    let st = FieldStats { docs, tokens: docs + t.pick(docs * 1000) }
+    let m = Bm25 { k1: t.pick(4000).to_f64() / 1000.0, b: t.pick(1001).to_f64() / 1000.0 }
+    let most = text_most(m, st, t.pick(docs + 1), t.pick(5000).to_f64() / 1000.0)
+    let unit = score_unit([most, most])
+    assert unit * most <= 2100000000.0
+    let w = Weights.text(m, st, most * unit)
+    for tf in 1..256 {
+        for c in 0..256 {
+            let s = w.of((tf * 256 + c).to_u16())
+            assert s >= 1 && s.to_f64() <= most * unit + 200.0
+            if tf > 1 { assert w.of((tf * 256 - 256 + c).to_u16()) <= s }
+            if c > 0 { assert w.of((tf * 256 + c - 1).to_u16()) >= s }
+        }
+    }
+}
+
+test "sparse weights keep their order and are close" (seed: u64, mut t: std.Tape) {
+    let x = std.f64.exp2(t.pick(150000).to_f64() / 10000.0 - 7.5)
+    let c = weight_code(x.to_f32())
+    assert std.f64.abs(code_weight(c) / x - 1.0) < 0.0222
+    assert weight_code((x * 1.05).to_f32()) >= c
+    assert weight_code(0.0) == 0 && weight_code(-1.0) == 0 && weight_code(0.000001) == 1 && weight_code(1000000.0) == 255
+    for c in 1..256 { assert weight_code(code_weight(c.to_u8()).to_f32()).to_u64() == c }
+}

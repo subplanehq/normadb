@@ -2,6 +2,9 @@
 namespace norma.app
 
 priv const MB: u64 = 1_048_576
+priv const WORKER_CACHE: u64 = 256 * MB
+/// Jobs that the worker runs side by side.
+priv const WORKER_SLOTS: u64 = 2
 /// Tries for each read of the storage, the first one included.
 priv const READ_TRIES: u64 = 4
 /// Bytes for each of the four caches of access lists.
@@ -14,22 +17,126 @@ pub fn cache_config(c: Config) -> norma.store.CacheConfig {
     norma.store.CacheConfig { ram_bytes: c.ram_mb * MB, disk }
 }
 
-/// Runs until it is told to stop. The writer uses the storage itself, because it settles the outcome of
-/// each request by its own rules. Everything that only reads goes through retries and the cache.
+/// The worker's socket. The engine listens on nothing here, so a stale file does no harm.
+priv fn jobs_path(c: Config) -> str { std.path.join(c.data, "jobs.sock") }
+
+priv fn writer_config(c: Config) -> norma.writer.RunConfig {
+    norma.writer.RunConfig { node: c.node.clone(), fast_dir: .Some(std.path.join(c.data, "fast")) }
+}
+
+priv fn api_config(c: Config) -> norma.api.ApiConfig {
+    let a = norma.api.ApiConfig.new(c.keys.clone())
+    a.host = c.host.clone()
+    a.port = c.port
+    a.development = c.open
+    a
+}
+
+/// Gives the background jobs their turns until `done` is set.
+priv fn work(role: norma.worker.Role, done: std.sync.Atomic<bool>) needs { norma.worker.Desk, norma.core.Timer } {
+    while !done.load(.SeqCst) { if !norma.worker.Desk.step(role) { norma.core.Timer.sleep_ns(5_000_000) } }
+}
+
+/// Logs new failures of background jobs, at most once in ten seconds.
+priv fn report(done: std.sync.Atomic<bool>) needs { norma.worker.Desk, norma.core.Timer, std.sys.Stdio } {
+    let seen: u64 = 0
+    let quiet: u64 = 0
+    while !done.load(.SeqCst) {
+        norma.core.Timer.sleep_ns(200_000_000)
+        quiet += 1
+        let (failed, last) = norma.worker.Desk.trouble()
+        if failed > seen && quiet >= 50 {
+            say("${failed - seen} background jobs failed and will run again. The last one: $last")
+            seen = failed
+            quiet = 0
+        }
+    }
+}
+
+/// The engine role: HTTP, queries, commits, and the planning of background jobs, until SIGTERM or SIGINT.
+///
+/// The writer uses the storage itself, because it settles the outcome of each request by its own rules.
+/// Everything that only reads goes through retries and the cache.
 pub fn engine(c: Config) -> u8
-    needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    needs {
+        norma.core.ObjectStore, norma.core.Timer, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    }
     fails { std.sys.IoError }
 {
-    if !c.data.is_empty() { std.sys.Fs.make_dir_all(c.data)? }
+    std.sys.Fs.make_dir_all(std.path.join(c.data, "fast"))?
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer signals.close()?
     provide { norma.store.RetryReads(READ_TRIES) } {
         provide { norma.core.Blocks.Live(cache_config(c)) } {
             provide {
-                norma.core.Ontologies.Live, norma.core.RecordIndex.Live, norma.core.GraphIndex.Live, norma.core.VectorIndex.Live,
-                norma.core.VectorClusters.Live, norma.core.Permissions.Live(PERMISSION_CACHE), norma.core.PartBuilder.Live, norma.core.Jobs.Off,
+                norma.core.Ontologies.Live, norma.core.RecordIndex.Live, norma.core.GraphIndex.Live, norma.core.TextIndex.Live, norma.core.VectorIndex.Live,
+                norma.core.VectorClusters.Live, norma.core.Permissions.Live(PERMISSION_CACHE), norma.core.PartBuilder.Live,
+                norma.writer.UploadBook.InMemory, norma.core.WriterLog.Live, norma.worker.Crew.Process(jobs_path(c)),
             } {
-                say("this build has no writer and no HTTP server yet")
-                norma.supervisor.EXIT_FATAL
+                run_engine(c, signals)
             }
         }
     }
+}
+
+priv fn run_engine(c: Config, signals: std.sys.SignalWatcher) -> u8
+    needs {
+        norma.core.ObjectStore, norma.core.Timer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
+        norma.core.VectorIndex, norma.core.VectorClusters, norma.core.Permissions, norma.core.PartBuilder, norma.writer.UploadBook, norma.core.WriterLog,
+        norma.worker.Crew, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    }
+{
+    let status: u8 = 0
+    let done = std.sync.Atomic.new<bool>(false)
+    let writing = writer_config(c)
+    // Jobs upload through the writer's book, and the writer's list of pending uploads includes those of jobs.
+    // The inner layer replaces the outer one, which the jobs never ask for that list.
+    provide { norma.core.Jobs.Off } { provide { norma.core.WriterUploads.Live } { provide { norma.core.Jobs.Live(norma.worker.Tempo {}) } { provide { norma.core.WriterUploads.Live } {
+        provide { norma.lifecycle.Live, norma.core.Commands.Live, norma.writer.Hall.Live, norma.core.Writer.Live(writing) } {
+            scope {
+                let writers = fork { norma.writer.run_writers(writing) }
+                let light = fork { work(.Light, done) }
+                let heavy = fork { work(.Heavy, done) }
+                let watch = fork { report(done) }
+                say("listening on http://${c.host}:${c.port}")
+                try { norma.api.serve(api_config(c), signals)? } catch {
+                    norma.api.ServeError { why } => { say("the server stopped: $why"); status = 1 },
+                }
+                norma.writer.stop_writers()
+                writers.join_ok()
+                done.store(true, .SeqCst)
+                light.join_ok()
+                heavy.join_ok()
+                watch.join_ok()
+            }
+        }
+    } } } }
+    status
+}
+
+/// The worker role: runs jobs that the engine sends, until SIGTERM or SIGINT.
+pub fn worker(c: Config) -> u8
+    needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(c.data)?
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer signals.close()?
+    let stop = std.sync.Atomic.new<bool>(false)
+    let status: u8 = 0
+    provide { norma.store.RetryReads(READ_TRIES) } {
+        // Jobs read whole parts once, so a small cache is enough.
+        provide { norma.core.Blocks.Live(norma.store.CacheConfig { ram_bytes: WORKER_CACHE, disk: .None }) } {
+            provide { norma.core.VectorClusters.Live, norma.core.PartBuilder.Live } {
+                scope {
+                    let jobs = fork { try { norma.worker.serve_jobs(jobs_path(c), WORKER_SLOTS, stop)?; true } catch { _ => false } }
+                    let going = true
+                    while going { going = (try std.sys.Signals.wait(signals, .None)).ok() is .Some(.None) }
+                    stop.store(true, .SeqCst)
+                    if !jobs.join_ok() { say("the worker can't open its socket, ${jobs_path(c)}"); status = 1 }
+                }
+            }
+        }
+    }
+    status
 }

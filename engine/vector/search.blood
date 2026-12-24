@@ -68,10 +68,21 @@ priv fn build_lookup(seed: u64, y: [f32]) -> Lookup requires y.len() % 128 == 0 
 /// What a search found and did.
 pub struct Found { pub best: Vec<Scored>, pub scored: u64, pub clusters: u64 }
 
+/// The same records in rising order. Lists by access list or filter arrive in order already.
+priv fn in_order(recs: [norma.core.RecNo]) -> Vec<norma.core.RecNo> {
+    let list = recs.to_vec()
+    for i in 1..recs.len() {
+        if recs[i].n < recs[i - 1].n {
+            list.sort_unstable_by { (a: norma.core.RecNo, b: norma.core.RecNo) -> std.Ordering => a.cmp(b) }
+            break
+        }
+    }
+    list
+}
+
 /// The best `keep` of these records by their 8-bit rows. Records without a vector drop out.
 pub fn best_middle(ns: str, x: Loaded, q: Query, recs: [norma.core.RecNo], keep: u64, deadline: norma.core.Deadline) -> Vec<norma.core.RecNo> needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } requires keep > 0 && keep <= 1000000 {
-    let list = recs.to_vec()
-    list.sort_unstable_by { (a: norma.core.RecNo, b: norma.core.RecNo) -> std.Ordering => a.cmp(b) }
+    let list = in_order(recs)
     let top = Top.new(keep)
     each_row(ns, x.middle, list, deadline) { i, codec, row => top.offer(Scored { score: q.rank(codec, row), id: list[i].n }) }?
     [norma.core.RecNo.of(h.id) for h in top.finish()]
@@ -142,8 +153,7 @@ pub fn scan_clusters(ns: str, x: Loaded, q: Query, scope: norma.core.Scope, reac
 
 /// The records that have an exact row, best first.
 pub fn rank_exact(ns: str, x: Loaded, q: Query, recs: [norma.core.RecNo], deadline: norma.core.Deadline) -> Vec<Scored> needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
-    let list = recs.to_vec()
-    list.sort_unstable_by { (a: norma.core.RecNo, b: norma.core.RecNo) -> std.Ordering => a.cmp(b) }
+    let list = in_order(recs)
     let out = Vec.with_capacity<Scored>(list.len())
     each_row(ns, x.exact, list, deadline) { i, codec, row => out.push(Scored { score: q.rank(codec, row), id: list[i].n }) }?
     sort_scored(mut out)

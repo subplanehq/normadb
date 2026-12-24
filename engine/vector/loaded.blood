@@ -152,26 +152,27 @@ pub fn find_row(layers: [LoadedRows], r: norma.core.RecNo) -> Option<(u64, u64)>
 /// Calls `f` with the stored row of every record that has one, and with the record's place in
 /// `recs`. Records next to each other in a page are read together.
 pub fn each_row(ns: str, layers: [LoadedRows], recs: [norma.core.RecNo], deadline: norma.core.Deadline, f: |u64, norma.core.Codec, [u8]| -> ()) needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
-    let i: u64 = 0
     let pages: u64 = 0
-    while i < recs.len() {
-        let .Some((layer, row)) = find_row(layers, recs[i]) else { i += 1; continue }
-        if pages % 64 == 0 { deadline.check()? }
-        pages += 1
-        let part = layers[layer]
-        let size = part.dir.row_size()
-        let per = part.dir.page_rows.to_u64()
-        let (page, at) = part.dir.place(row)
-        let codec = part.dir.codec
-        let found: Vec<(u64, u64)> = [(i, at)]
-        let next = i + 1
-        while next < recs.len() {
-            let .Some((l, r)) = find_row(layers, recs[next]) else { break }
-            if l != layer || r / per != row / per { break }
-            found.push((next, r % per * size))
-            next += 1
+    // Rows of the page that is being collected: the place in `recs`, and where the row begins.
+    let found: Vec<(u64, u64)> = []
+    let here: Option<(u64, u64)> = .None
+    for i in 0..recs.len() + 1 {
+        let next: Option<(u64, u64)> = if i < recs.len() { find_row(layers, recs[i]) } else { Option.None }
+        if i < recs.len() && next is .None { continue }
+        let place: Option<(u64, u64)> = match next { .Some((layer, row)) => .Some((layer, row / layers[layer].dir.page_rows.to_u64())), .None => .None }
+        if place != here {
+            if here is .Some((layer, page)) {
+                if pages % 64 == 0 { deadline.check()? }
+                pages += 1
+                let part = layers[layer]
+                let size = part.dir.row_size()
+                let codec = part.dir.codec
+                let (bytes, _) = part.dir.place(page * part.dir.page_rows.to_u64())
+                with_section(ns, part.object, bytes) { b => for x in found { f(x.0, codec, b[x.1..x.1 + size]) } }?
+                found.clear()
+            }
+            here = place
         }
-        with_section(ns, part.object, page) { b => for x in found { f(x.0, codec, b[x.1..x.1 + size]) } }?
-        i = next
+        if next is .Some((layer, row)) { let (_, at) = layers[layer].dir.place(row); found.push((i, at)) }
     }
 }

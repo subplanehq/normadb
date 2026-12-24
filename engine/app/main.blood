@@ -2,6 +2,7 @@
 ///
 ///     normadb run FILE            starts the engine and the worker, and restarts them after a crash
 ///     normadb engine FILE         HTTP, queries and commits
+///     normadb worker FILE         background jobs for the engine
 ///     normadb check FILE          checks the configuration and the storage
 ///     normadb new-key             makes an API key, and its digest for the configuration file
 ///
@@ -11,7 +12,7 @@ namespace norma.app
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("normadb: $line") }
 
-priv const USAGE: str = "usage: normadb run|engine|check FILE, or normadb new-key"
+priv const USAGE: str = "usage: normadb run|engine|worker|check FILE, or normadb new-key"
 
 /// What the command line asks for.
 pub struct Args {
@@ -119,19 +120,9 @@ pub fn main() -> u8 {
             if !storage_ok() { return norma.supervisor.EXIT_FATAL }
             match a.role {
                 "engine" => try { engine(c)? } catch { _ => { say("the engine can't use its data directory, ${c.data}"); norma.supervisor.EXIT_FATAL } },
-                "worker" => { say("the worker has no jobs of its own yet"); wait_for_stop() },
+                "worker" => try { worker(c)? } catch { _ => { say("the worker can't use its data directory, ${c.data}"); norma.supervisor.EXIT_FATAL } },
                 _ => { say("the storage is fit for use"); 0 },
             }
         }
     }
-}
-
-/// Until SIGTERM or SIGINT.
-priv fn wait_for_stop() -> u8 needs { std.sys.Signals } {
-    try {
-        let watcher = std.sys.Signals.open([.Term, .Int])?
-        defer watcher.close()?
-        while std.sys.Signals.wait(watcher, .None)? is .None {}
-        0
-    } catch { _ => 1 }
 }

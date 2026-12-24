@@ -192,8 +192,9 @@ priv fn overdue(mut seats: Vec<Seat>, now: i64) -> Vec<str> {
 /// its own, before the first request.
 pub fn run_writers(c: RunConfig) needs { Ports, Hall, norma.core.Caretaker, std.tasks.Tasks } {
     scope {
-        let jobs = [fork { serve_all(c) } for _ in 0..std.num.max(c.tasks, 1)]
-        let care = [fork { care_for(i, c.caretakers) } for i in 0..c.caretakers]
+        // One list for both kinds, because Blood 0.0.19 can't build a second list of tasks in a scope.
+        let (serving, caring) = (std.num.max(c.tasks, 1), c.caretakers)
+        let all = [fork { if k < serving { serve_all(c) } else { care_for(k - serving, caring) } } for k in 0..serving + caring]
         let end: Option<i64> = .None
         loop {
             let now = norma.core.Timer.now_ns()
@@ -206,8 +207,7 @@ pub fn run_writers(c: RunConfig) needs { Ports, Hall, norma.core.Caretaker, std.
             norma.core.Timer.sleep_ns(BUSY_NS)
         }
         Hall.finish()
-        for t in move jobs { t.join_ok() }
-        for t in move care { t.join_ok() }
+        for t in move all { t.join_ok() }
     }
 }
 

@@ -1,0 +1,704 @@
+/// One search, from the request to the answer: scope, rankings, graph, fusion, rescoring, evidence (docs/architecture.md,
+/// section 10).
+namespace norma.query
+
+/// Which snapshot an answer comes from.
+@derive(Eq, Show)
+pub struct SnapshotRef { pub branch: Option<str>, pub seq: norma.core.Seq, pub name: Option<str> }
+
+pub fn Snapshot.reference(s: Snapshot) -> SnapshotRef { SnapshotRef { branch: s.branch.clone(), seq: s.seq, name: s.name.clone() } }
+
+/// One search that found a record.
+@derive(Eq, Show)
+pub struct FoundBy { pub search: Search, pub space: str, pub rank: u32, pub score: f64, pub added: f64 }
+
+@derive(Eq, Show)
+pub struct PathStep { pub from: norma.core.PublicId, pub relation: norma.core.PublicId, pub to: norma.core.PublicId, pub backwards: bool }
+
+/// How the graph led to a record. `implied` marks a chain.
+@derive(Eq, Show)
+pub struct Path { pub score: f64, pub implied: bool, pub steps: Vec<PathStep> }
+
+pub struct Found {
+    pub record: norma.core.Record
+    pub score: f64
+    pub found_by: Vec<FoundBy>
+    pub paths: Vec<Path>
+    pub parent: Option<norma.core.Record>
+    /// Relation type, and the entity it leads to.
+    pub linked: Vec<(str, norma.core.Record)>
+    /// Deleted since, and shown only because the snapshot is old.
+    pub restored: bool
+}
+
+@derive(Eq, Show)
+pub struct Stage { pub name: str, pub took_ns: i64, pub candidates: Option<u64> }
+
+@derive(Copy, Eq, Show)
+pub enum VectorPlan { None, Scan, Clusters }
+
+@derive(Eq, Show)
+pub struct Plan {
+    pub vector: VectorPlan
+    /// Records that the caller may see and that pass the filters. `None` above `exact_scan_max`.
+    pub permitted: Option<u64>
+    pub text: bool
+    pub shards: u64
+}
+
+pub struct SearchAnswer {
+    pub snapshot: SnapshotRef
+    pub results: Vec<Found>
+    /// Codes of docs/api.md, section 4.
+    pub warnings: Vec<str>
+    pub plan: Plan
+    pub stages: Vec<Stage>
+    /// Scores of words may be shown. They say something about hidden records if word statistics count those.
+    pub show_scores: bool
+}
+
+/// How a node was reached, as record numbers. Only results are turned into public IDs.
+priv struct Link { from: norma.core.RecNo, relation: norma.core.RecNo, reverse: bool, to: norma.core.RecNo }
+priv struct Trail { node: norma.core.RecNo, score: f64, implied: bool, links: Vec<Link> }
+
+/// One ranking to compute. All of them run at the same time.
+@derive(Copy)
+priv enum Job { Text, Vector(u64), Sparse(u64), Alias }
+
+/// Stage timings, in order.
+priv struct Clock { last: i64, stages: Vec<Stage> }
+
+priv fn Clock.done(mut c: Clock, name: str, candidates: Option<u64>) needs { norma.core.Timer } {
+    let now = norma.core.Timer.now_ns()
+    c.stages.push(Stage { name: name.clone(), took_ns: now - c.last, candidates })
+    c.last = now
+}
+
+/// Hits that each ranking keeps. More than the limit, because fusion can lift a record that no search put first.
+pub fn depth_of(limit: u32, effort: u32) -> u64
+    ensures { k => k >= limit.to_u64() && k <= 5000 }
+    requires limit <= 1000 && effort <= 10
+{
+    let base = std.num.max(100, limit.to_u64() * 2)
+    std.num.min(5000, if effort > 5 { base * (effort.to_u64() - 4) } else { base })
+}
+
+priv fn space_of(s: Snapshot, name: str, kind: norma.core.SpaceKind, field: str) -> norma.core.VectorSpace fails { norma.core.Fault } {
+    for x in s.settings.spaces { if x.name == name && x.kind == kind { return x.clone() } }
+    fail bad(.BadVector, field, "there is no such vector space `$name`")
+}
+
+/// Checks what only the namespace knows: its spaces and their dimensions.
+priv fn check_spaces(s: Snapshot, r: SearchRequest) fails { norma.core.Fault } {
+    for v in r.vectors {
+        let x = space_of(s, v.vector.space, .Dense, "vectors")?
+        if v.vector.values.len() != x.dimensions.to_u64() { fail bad(.BadVector, "vectors", "`${x.name}` has ${x.dimensions} dimensions") }
+    }
+    for v in r.sparse { let _ = space_of(s, v.vector.space, .Sparse, "sparse")? }
+    if r.max_sim is .Some(m) {
+        let x = space_of(s, m.vector.space, .Multi, "maxsim")?
+        if m.vector.values.len() != x.dimensions.to_u64() * m.vector.count.to_u64() { fail bad(.BadVector, "maxsim", "`${x.name}` has ${x.dimensions} dimensions") }
+    }
+}
+
+/// Everything a result must pass, as one filter. `None` if there is nothing to check.
+pub fn scope_filter(s: Snapshot, kinds: Kinds, types: [str], filter: Option<norma.core.Filter>, at: Option<i64>, least: Option<f64>) -> Option<norma.core.Filter>
+    needs { norma.core.Ontologies } fails { norma.core.Fault }
+{
+    let all: Vec<norma.core.Filter> = []
+    if of_kinds(kinds) is .Some(f) { all.push(f) }
+    if types.len() > 0 { all.push(of_types(s, types, "types")?) }
+    if filter is .Some(f) { all.push(resolve(s, f)?) }
+    if at is .Some(t) { all.push(valid_at(t)) }
+    if least is .Some(c) { all.push(.Is { field: "@confidence", op: .Gte, value: .Real(c) }) }
+    if all.len() == 0 { .None } else { .Some(.And(all)) }
+}
+
+/// Runs a filter on every shard.
+pub fn select(s: Snapshot, f: norma.core.Filter, deadline: norma.core.Deadline) -> Vec<norma.core.RecordSet> needs { norma.core.TextIndex, std.tasks.Tasks } fails { norma.core.IndexError } {
+    all_of(std.tasks.par_map(shard_list(s)) { k => try norma.core.TextIndex.filter(s.state.shards[k], f, deadline) })?
+}
+
+/// Keeps the records of `a` that are in `b` too.
+priv fn both(a: norma.core.RecordSet, b: norma.core.RecordSet) -> norma.core.RecordSet {
+    let (few, many) = if a.len() < b.len() { (a.to_vec(), true) } else { (b.to_vec(), false) }
+    let out = norma.core.RecordSet.new()
+    for r in few { if (if many { b.contains(r) } else { a.contains(r) }) { let _ = out.insert(r) } }
+    out
+}
+
+priv fn step_list(s: Snapshot, names: [RelationName], field: str) -> Vec<norma.core.Step> needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    let out: Vec<norma.core.Step> = []
+    if names.len() == 0 {
+        if s.state.manifest.ontology is .Some(o) {
+            for r in told(try norma.core.Ontologies.relations(s.ns, o))? {
+                out.push(norma.core.Step { relation: r, reverse: false })
+                out.push(norma.core.Step { relation: r, reverse: true })
+            }
+        }
+        return out
+    }
+    for n in names { for x in steps_of(s, n, field)? { if !out.contains(x) { out.push(x) } } }
+    out
+}
+
+/// Weights from the ontology, unless the request sets others.
+priv fn weighted(s: Snapshot, steps: [norma.core.Step], own: [Weighted]) -> Vec<norma.graph.Weighted> needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    let set: Vec<(norma.core.RelationNo, f64)> = []
+    for w in own { for r in find_type(s, w.name, "relation_weights")?.relations { set.push((r, w.weight)) } }
+    let out: Vec<norma.graph.Weighted> = []
+    for x in steps {
+        let weight: f64 = 1.0
+        if s.state.manifest.ontology is .Some(o) { weight = told(try norma.core.Ontologies.weight(s.ns, o, x.relation))? }
+        for (r, w) in set { if r == x.relation { weight = w } }
+        if weight > 0.0 { out.push(norma.graph.Weighted { step: x, weight }) }
+    }
+    out
+}
+
+/// The nodes within some hops of these entities, themselves included.
+priv fn neighbourhood(s: Snapshot, q: Query, w: Within, at: Option<i64>, mut cut: bool) -> Vec<norma.core.RecordSet>
+    needs { norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let steps = step_list(s, w.relations, "within.relations")?
+    let front: Vec<norma.core.RecNo> = []
+    for x in told(try get(s, q, w.ids, false))? { if x is .Some((seen, _)) { front.push(seen.no()) } }
+    let inside = norma.core.RecordSet.of(front)
+    for _ in 0..w.hops {
+        if front.len() == 0 || steps.len() == 0 { break }
+        let ask = norma.core.HopAsk { nodes: front, steps: steps.clone(), per_node: 100_000, budget: 100_000, at }
+        let next: Vec<norma.core.RecNo> = []
+        let read: u64 = 0
+        for reply in told(try hop_all(s, q, ask))? {
+            for e in reply.edges { if inside.insert(e.node) { next.push(e.node) } }
+            for c in reply.counts { read += c.visible }
+        }
+        if read > 100_000 { cut = true }
+        front = next
+    }
+    let out: Vec<norma.core.RecordSet> = [norma.core.RecordSet.new() for _ in s.state.shards]
+    for r in inside.to_vec() { let _ = out[s.state.shard_of(r)].insert(r) }
+    out
+}
+
+/// Fills in the fields and weights of the ontology if the request names none.
+priv fn full_text(s: Snapshot, t: norma.core.TextQuery) -> norma.core.TextQuery needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    if t.fields.len() > 0 { return t.clone() }
+    let fields: Vec<(str, f64)> = [("text", 1.0)]
+    if s.state.manifest.ontology is .Some(o) { for f in told(try norma.core.Ontologies.text_fields(s.ns, o))? { fields.push((f.name.clone(), f.weight)) } }
+    norma.core.TextQuery { text: t.text.clone(), fields, match_all: t.match_all }
+}
+
+priv fn text_hits(s: Snapshot, q: Query, t: norma.core.TextQuery, k: u64) -> Vec<norma.core.Hit> needs { norma.core.TextIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let parts = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { view, _, scope => try norma.core.TextIndex.stats(view, t, scope, q.deadline) } })?
+    let sum = norma.core.WordStats { totals: norma.core.TextTotals { passages: 0, length: 0 }, passages: [] }
+    for p in parts {
+        sum.totals.passages += p.totals.passages
+        sum.totals.length += p.totals.length
+        while sum.passages.len() < p.passages.len() { sum.passages.push(0) }
+        for i in 0..p.passages.len() { sum.passages[i] += p.passages[i] }
+    }
+    let hits = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { view, _, scope => try norma.core.TextIndex.search(view, t, sum, scope, k.to_u32(), q.deadline) } })?
+    merge_hits(hits, k)
+}
+
+/// Up to this many permitted records, every vector is compared. Above it, the clusters are searched.
+priv fn permitted_list(s: Snapshot, q: Query) -> Option<Vec<norma.core.Seen>> needs { norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let max = s.settings.exact_scan_max
+    let lists = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { _, folded, scope => .Ok(norma.core.Permissions.list(folded, scope, max)) } })?
+    let out: Vec<norma.core.Seen> = []
+    for l in lists { match l { .Some(x) => { for y in x { out.push(y) } }, .None => return .None } }
+    if out.len() > max.to_u64() { .None } else { .Some(out) }
+}
+
+priv fn rescore(s: Snapshot, q: Query, v: norma.core.DenseVector, hits: [norma.core.Hit], k: u64) -> Vec<norma.core.Hit> needs { norma.core.VectorIndex, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let got = all_of(std.tasks.par_map(shard_list(s)) { n => try rescore_own(s, q, v, hits, n, k) })?
+    let out: Vec<norma.core.Hit> = []
+    for one in got { for x in one { out.push(x) } }
+    top(mut out, k)
+    out
+}
+
+priv fn rescore_own(s: Snapshot, q: Query, v: norma.core.DenseVector, hits: [norma.core.Hit], shard: u64, k: u64) -> Vec<norma.core.Hit> needs { norma.core.VectorIndex } fails { norma.core.IndexError } {
+    let mine = own_hits(s, hits, shard)
+    if mine.len() == 0 { return [] }
+    norma.core.VectorIndex.rescore(s.state.shards[shard], v, mine, k.to_u32(), q.deadline)?
+}
+
+priv fn vector_hits(s: Snapshot, q: Query, r: SearchRequest, v: norma.core.DenseVector, scan: Option<Vec<norma.core.Seen>>, k: u64) -> Vec<norma.core.Hit>
+    needs { norma.core.VectorIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    if scan is .Some(all) {
+        let hits: Vec<norma.core.Hit> = [norma.core.Hit { rec: x, score: 0.0 } for x in all]
+        return rescore(s, q, v, hits, k)?
+    }
+    let hits = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { view, _, scope => try norma.core.VectorIndex.search(view, v, scope, k.to_u32(), r.effort, r.exact, q.deadline) } })?
+    rescore(s, q, v, merge_hits(hits, std.num.max(k, s.settings.rescore_exact.to_u64())), k)?
+}
+
+priv const ALIAS_WORDS: u64 = 6
+
+/// Every run of up to six words in the text, longest first, with its number of words. An alias must match one exactly.
+pub fn alias_candidates(text: str) -> Vec<(str, u64)> {
+    let words: Vec<str> = []
+    for w in text.split_whitespace() {
+        let clean = w.trim_matches("\"'?!,.;:()")
+        if !clean.is_empty() && words.len() < 32 { words.push(clean.clone()) }
+    }
+    let out: Vec<(str, u64)> = []
+    for n in 0..std.num.min(ALIAS_WORDS, words.len()) {
+        let len = std.num.min(ALIAS_WORDS, words.len()) - n
+        for i in 0..words.len() - len + 1 {
+            let run = std.text.join(words[i..i + len].to_vec(), " ")
+            if !out.any({ x => x.0 == run }) { out.push((run, len)) }
+        }
+    }
+    out
+}
+
+priv fn alias_own(view: norma.core.ShardView, scope: norma.core.Scope, names: [(str, u64)]) -> norma.core.Hits needs { norma.core.RecordIndex } fails { norma.core.IndexError } {
+    let hits: Vec<norma.core.Hit> = []
+    let done: Set<norma.core.RecNo> = Set.new()
+    for (name, words) in names {
+        for rec in norma.core.RecordIndex.by_alias(view, name)? {
+            if scope.fresh(rec) is .Some(seen) { if done.insert(rec) { hits.push(norma.core.Hit { rec: seen, score: words.to_f64() }) } }
+        }
+    }
+    norma.core.Hits { hits, scored: 0 }
+}
+
+priv fn alias_hits(s: Snapshot, q: Query, text: str, k: u64) -> Vec<norma.core.Hit> needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let names = alias_candidates(text)
+    let got = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { view, _, scope => try alias_own(view, scope, names) } })?
+    merge_hits(got, k)
+}
+
+priv fn sparse_hits(s: Snapshot, q: Query, v: norma.core.SparseVector, k: u64) -> Vec<norma.core.Hit> needs { norma.core.TextIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let got = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { view, _, scope => try norma.core.TextIndex.search_sparse(view, v, scope, k.to_u32(), q.deadline) } })?
+    merge_hits(got, k)
+}
+
+priv fn run_job(s: Snapshot, q: Query, r: SearchRequest, text: Option<norma.core.TextQuery>, scan: Option<Vec<norma.core.Seen>>, k: u64, j: Job) -> Ranking
+    needs { norma.core.VectorIndex, norma.core.TextIndex, norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let w = r.fusion_weights
+    match j {
+        .Text => match text {
+            .Some(t) => Ranking { search: .Text, weight: w.text, hits: text_hits(s, q, t, k)? },
+            .None => Ranking { search: .Text, hits: [] },
+        },
+        .Alias => match text {
+            .Some(t) => Ranking { search: .Alias, weight: w.alias, hits: alias_hits(s, q, t.text, k)? },
+            .None => Ranking { search: .Alias, hits: [] },
+        },
+        .Vector(i) => Ranking { search: .Vector, space: r.vectors[i].vector.space.clone(), weight: w.vector * r.vectors[i].weight, hits: vector_hits(s, q, r, r.vectors[i].vector, scan, k)? },
+        .Sparse(i) => Ranking { search: .Sparse, space: r.sparse[i].vector.space.clone(), weight: w.sparse * r.sparse[i].weight, hits: sparse_hits(s, q, r.sparse[i].vector, k)? },
+    }
+}
+
+/// Seeds of the graph steps: what the client named, and the best hits so far.
+priv fn seeds_of(start: [norma.core.Seen], soon: [Fused]) -> Vec<norma.graph.Seed> {
+    let out: Vec<norma.graph.Seed> = []
+    let high = if soon.len() > 0 { soon[0].score } else { 0.0 }
+    for x in start { out.push(norma.graph.Seed { node: x.no(), mass: 1.0 }) }
+    if high > 0.0 {
+        for f in soon { if !start.any({ x => x == f.rec }) { out.push(norma.graph.Seed { node: f.rec.no(), mass: f.score / high }) } }
+    }
+    out
+}
+
+priv const SEEDS: u64 = 50
+
+priv fn expand(s: Snapshot, q: Query, r: SearchRequest, e: Expand, seeds: [norma.graph.Seed], mut warnings: Vec<str>) -> Vec<Trail>
+    needs { norma.core.Ontologies, norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let steps = weighted(s, step_list(s, e.relations, "expand.relations")?, r.relation_weights)?
+    let out: Vec<Trail> = []
+    if steps.len() == 0 || seeds.len() == 0 { return out }
+    match e.method {
+        .Typed => {
+            let ask = norma.graph.Expand {
+                seeds: seeds.to_vec(), steps, hops: if e.hops == 2 { .Two } else { .One },
+                per_node: norma.graph.PerStep(e.per_node.to_u64()), keep: norma.graph.Keep(e.intermediates.to_u64()), at: r.valid_at,
+            }
+            let got = told(try graph_expand(s, q, ask))?
+            if got.incomplete { warn(mut warnings, "relations_limit") }
+            for i in 0..got.reached.len() {
+                let at = got.reached[i]
+                let links: Vec<Link> = []
+                let vias = got.path(i)
+                for n in 0..vias.len() {
+                    let to = if n + 1 < vias.len() { vias[n + 1].from } else { at.node }
+                    links.push(Link { from: vias[n].from, relation: vias[n].relation, reverse: vias[n].step.reverse, to })
+                }
+                // The way back to a starting node explains nothing.
+                if links.len() > 0 { if links[0].from == at.node { links = [] } }
+                out.push(Trail { node: at.node, score: at.score, implied: false, links })
+            }
+        },
+        .PageRank => {
+            let ask = norma.graph.PageRank {
+                seeds: seeds.to_vec(), steps, restart: 1.0 - e.damping, per_node: norma.graph.PerStep(e.per_node.to_u64()),
+                keep: norma.graph.Keep(e.intermediates.to_u64()), at: r.valid_at,
+            }
+            let got = told(try graph_rank(s, q, ask))?
+            if got.incomplete { warn(mut warnings, "neighborhood_limit") }
+            for x in got.ranked { out.push(Trail { node: x.node, score: x.mass, implied: false, links: [] }) }
+        },
+    }
+    out
+}
+
+/// The request's checks already refused bad weights, so one here comes from a damaged ontology.
+priv fn bad_weight() -> norma.core.IndexError { .Damaged(norma.core.Damaged { what: "a relation has a bad weight" }) }
+
+// The graph steps are driven from here, one hop at a time over all shards. A layer that lent them the
+// snapshot would be simpler, but Blood lets no layer that borrows its state read from storage.
+priv fn graph_expand(s: Snapshot, q: Query, ask: norma.graph.Expand) -> norma.graph.Expanded
+    needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let x = norma.graph.Expansion.new(ask) catch { norma.graph.BadWeight {} => fail bad_weight() }
+    while x.ask() is .Some(hop) { x.absorb(hop, hop_all(s, q, hop)?)? }
+    x.finish()
+}
+
+priv fn graph_rank(s: Snapshot, q: Query, ask: norma.graph.PageRank) -> norma.graph.Ranked
+    needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let x = norma.graph.Ranking.new(ask) catch { norma.graph.BadWeight {} => fail bad_weight() }
+    while x.ask() is .Some(hop) { x.absorb(hop, hop_all(s, q, hop)?)? }
+    x.finish()
+}
+
+priv fn graph_follow(s: Snapshot, q: Query, ask: norma.graph.Follow) -> norma.graph.Walk
+    needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let w = norma.graph.Walk.new(ask)
+    while w.ask() is .Some(hop) { w.absorb(hop, hop_all(s, q, hop)?)? }
+    w
+}
+
+priv fn warn(mut all: Vec<str>, code: str) { if !all.contains(code) { all.push(code.clone()) } }
+
+priv fn chains(s: Snapshot, q: Query, r: SearchRequest, c: Chains, seeds: [norma.graph.Seed], mut warnings: Vec<str>) -> Vec<Trail>
+    needs { norma.core.Ontologies, norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let out: Vec<Trail> = []
+    let .Some(o) = s.state.manifest.ontology else { fail bad(.BadRequest, "follow_chains.relations", "the ontology has no relations") }
+    for name in c.relations {
+        let back = name.starts_with("^")
+        let bare = if back { name[1..name.len()].clone() } else { name.clone() }
+        let steps = told(try norma.core.Ontologies.steps(s.ns, o, bare))?
+        if steps.len() == 0 { fail bad(.BadRequest, "follow_chains.relations", "the ontology has no relation `$bare`") }
+        for x in steps { if !told(try norma.core.Ontologies.is_chain(s.ns, o, x.relation))? { fail bad(.BadRequest, "follow_chains.relations", "the ontology doesn't mark `$bare` as a chain") } }
+        // A chain has a direction: up through `part_of`, or down through `^part_of`.
+        let ways: Vec<norma.core.Step> = [norma.core.Step { relation: x.relation, reverse: x.reverse != back } for x in steps]
+        let ask = norma.graph.Follow { seeds: [x.node for x in seeds], steps: ways, depth: norma.graph.Depth(c.max_steps.to_u64()), at: r.valid_at }
+        let walk = told(try graph_follow(s, q, ask))?
+        if walk.incomplete { warn(mut warnings, "relations_limit") }
+        for i in 0..walk.found.len() {
+            let f = walk.found[i]
+            if f.depth == 0 { continue }
+            let links: Vec<Link> = []
+            let from = f.node
+            for j in walk.path(i) { links.push(Link { from, relation: j.relation, reverse: j.step.reverse, to: j.node }); from = j.node }
+            // The walk's links name the node they lead to. The first one starts at the seed.
+            if links.len() > 0 { links[0].from = start_of(walk, i) }
+            out.push(Trail { node: f.node, score: 1.0 / f.depth.to_f64(), implied: f.depth > 1, links })
+        }
+    }
+    out
+}
+
+/// The hits of the graph steps, each node with its best score.
+priv fn graph_ranking(s: Snapshot, q: Query, trails: [Trail], start: [norma.core.Seen], weight: f64, k: u64) -> Ranking
+    needs { norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let best: Map<norma.core.RecNo, f64> = Map.new()
+    for t in trails { if (best.get_cloned(t.node) ?? 0.0) < t.score { best.insert(t.node, t.score) } }
+    // What the client started from isn't news.
+    for x in start { let _ = best.remove(x.no()) ?? 0.0 }
+    let nodes: Vec<norma.core.RecNo> = best.keys_view().to_vec()
+    let hits: Vec<norma.core.Hit> = []
+    for x in check_all(s, q, nodes, true)? { if x is .Some(seen) { hits.push(norma.core.Hit { rec: seen, score: best.get_cloned(seen.no()) ?? 0.0 }) } }
+    top(mut hits, k)
+    Ranking { search: .Graph, weight, hits }
+}
+
+/// A fused hit with its record.
+priv struct Candidate { hit: Fused, record: norma.core.Record }
+
+/// Lifts records of the preferred types: a weight of 1 doubles a score.
+priv fn prefer(s: Snapshot, wanted: [Weighted], mut all: Vec<Candidate>) needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    let .Some(o) = s.state.manifest.ontology else { return }
+    let lifts: Vec<(Vec<norma.core.TypeNo>, f64)> = []
+    for w in wanted { lifts.push((find_type(s, w.name, "answer_types")?.types, w.weight)) }
+    let known: Map<str, f64> = Map.new()
+    for c in mut all {
+        let name = c.record.id.type_name.clone()
+        if known.get_cloned(name) is .None {
+            let lift: f64 = 0.0
+            if told(try norma.core.Ontologies.type_no(s.ns, o, name))? is .Some(t) { for (types, weight) in lifts { if types.contains(t) && weight > lift { lift = weight } } }
+            known.insert(name.clone(), lift)
+        }
+        c.hit.score *= 1.0 + (known.get_cloned(name) ?? 0.0)
+    }
+}
+
+/// Fused hits with their records, without those that turn out not to be there or to have a hidden end.
+priv fn load_hits(s: Snapshot, q: Query, move hits: Vec<Fused>, vectors: bool) -> Vec<Candidate>
+    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let recs: Vec<norma.core.Seen> = [h.rec for h in hits]
+    let records = fetch(s, recs, vectors)?
+    let ids: Vec<norma.core.PublicId> = []
+    for r in records { match r { .Some(x) => ids.push(x.id.clone()), .None => fail .Damaged(norma.core.Damaged { what: "an index names a record that isn't there" }) } }
+    let ends = ends_seen(s, q, ids)?
+    let out: Vec<Candidate> = []
+    let i: u64 = 0
+    for h in move hits {
+        if ends[i] { if records[i] is .Some(x) { out.push(Candidate { hit: h, record: x.clone() }) } }
+        i += 1
+    }
+    out
+}
+
+/// The best `limit` hits in their final order: score, then public ID.
+priv fn choose(mut all: Vec<Candidate>, limit: u64) {
+    all.sort_by { a, b => if a.hit.score > b.hit.score { .Less } else if a.hit.score < b.hit.score { .Greater } else { a.record.id.cmp(b.record.id) } }
+    if all.len() > limit { all.truncate(limit) }
+}
+
+/// The paths that led to one result, at most 3, with public IDs. Every record on them was checked by the graph steps.
+priv fn paths_of(node: norma.core.RecNo, trails: [Trail], names: Map<norma.core.RecNo, norma.core.PublicId>) -> Vec<Path> {
+    let mine: Vec<Trail> = [t.clone() for t in trails if t.node == node && t.links.len() > 0]
+    mine.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    let out: Vec<Path> = []
+    for t in mine {
+        if out.len() == 3 { break }
+        let steps: Vec<PathStep> = []
+        for l in t.links {
+            if names.get_cloned(l.from) is .Some(from) { if names.get_cloned(l.to) is .Some(to) { if names.get_cloned(l.relation) is .Some(relation) {
+                steps.push(PathStep { from, relation, to, backwards: l.reverse })
+            } } }
+        }
+        if steps.len() == t.links.len() { out.push(Path { score: t.score, implied: t.implied, steps }) }
+    }
+    out
+}
+
+/// Public IDs of everything on the results' paths. Relations may live on any shard, so this asks for nodes and relations
+/// alike by number, and drops what the caller may not see.
+priv fn path_names(s: Snapshot, q: Query, chosen: [Candidate], trails: [Trail]) -> Map<norma.core.RecNo, norma.core.PublicId>
+    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let wanted: Set<norma.core.RecNo> = Set.new()
+    for c in chosen { let _ = wanted.insert(c.hit.rec.no()) }
+    let all: Set<norma.core.RecNo> = Set.new()
+    for t in trails { if wanted.contains(t.node) { for l in t.links { let _ = all.insert(l.from); let _ = all.insert(l.to); let _ = all.insert(l.relation) } } }
+    let recs: Vec<norma.core.RecNo> = all.items()
+    let seen: Vec<norma.core.Seen> = []
+    for x in check_all(s, q, recs, false)? { if x is .Some(y) { seen.push(y) } }
+    let out: Map<norma.core.RecNo, norma.core.PublicId> = Map.new()
+    let i: u64 = 0
+    for r in fetch(s, seen, false)? { if r is .Some(x) { out.insert(seen[i].no(), x.id.clone()) }; i += 1 }
+    out
+}
+
+/// The document of each passage, for `include.parent`.
+priv fn parents_of(s: Snapshot, q: Query, chosen: [Candidate]) -> Vec<Option<norma.core.Record>>
+    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let ids: Vec<norma.core.PublicId> = []
+    let at: Vec<u64> = []
+    for i in 0..chosen.len() { if chosen[i].record.body is .Passage(p) { if p.document is .Some(d) { ids.push(d.clone()); at.push(i) } } }
+    let out: Vec<Option<norma.core.Record>> = [.None for _ in chosen]
+    let n: u64 = 0
+    for x in get(s, q, ids, false)? { if x is .Some((_, r)) { out[at[n]] = .Some(r.clone()) }; n += 1 }
+    out
+}
+
+/// Answers one search on a pinned snapshot. The caller checked the request and holds the lease.
+pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline: norma.core.Deadline) -> SearchAnswer
+    needs {
+        norma.core.VectorIndex, norma.core.TextIndex, norma.core.GraphIndex, norma.core.RecordIndex, norma.core.Permissions,
+        norma.core.Ontologies, norma.core.Timer, std.tasks.Tasks,
+    } fails { norma.core.Fault }
+{
+    let clock = Clock { last: norma.core.Timer.now_ns(), stages: [] }
+    let warnings: Vec<str> = []
+    check_spaces(s, r)?
+    let q = begin(s, groups, deadline)?
+
+    // Scope.
+    let types = r.types.clone()
+    let filter = scope_filter(s, r.kinds, types, r.filter, r.valid_at, r.min_confidence)?
+    if r.answer_types_only {
+        let names: Vec<str> = [w.name.clone() for w in r.answer_types]
+        let only = of_types(s, names, "answer_types")?
+        filter = match filter { .Some(f) => .Some(.And([f.clone(), only])), .None => .Some(only) }
+    }
+    if filter is .Some(f) { q.only = told(try select(s, f, deadline))? }
+    if r.within is .Some(w) {
+        let cut = false
+        let near = neighbourhood(s, q.unfiltered(), w, r.valid_at, mut cut)?
+        if cut { warn(mut warnings, "relations_limit") }
+        q.only = if q.only.len() == 0 { near } else { [both(q.only[i], near[i]) for i in 0..near.len()] }
+    }
+    let start: Vec<norma.core.Seen> = []
+    for x in told(try get(s, q, r.start, false))? { if x is .Some((seen, _)) { start.push(seen) } }
+    let scan: Option<Vec<norma.core.Seen>> = .None
+    if r.vectors.len() > 0 && !r.exact { scan = told(try permitted_list(s, q))? }
+    clock.done("scope", match scan { .Some(x) => .Some(x.len()), .None => .None })
+
+    // Search.
+    let k = depth_of(r.limit, r.effort)
+    let text: Option<norma.core.TextQuery> = match r.text { .Some(t) => .Some(full_text(s, t)?), .None => .None }
+    let jobs: Vec<Job> = []
+    if text is .Some(_) { jobs.push(.Text); if r.aliases && r.kinds.entity { jobs.push(.Alias) } }
+    for i in 0..r.vectors.len() { jobs.push(.Vector(i)) }
+    for i in 0..r.sparse.len() { jobs.push(.Sparse(i)) }
+    let rankings = told(try all_of(std.tasks.par_map(jobs) { j => try run_job(s, q, r, text, scan, k, j) }))?
+    clock.done("search", .Some(sum_hits(rankings)))
+
+    // Graph.
+    let trails: Vec<Trail> = []
+    if r.expand is .Some(_) || r.chains is .Some(_) || start.len() > 0 {
+        let soon = fuse(copy_rankings(rankings), r.fusion)
+        best(mut soon, SEEDS)
+        let seeds = seeds_of(start, soon)
+        let open = q.unfiltered()
+        // `start` alone asks for its direct neighbours.
+        let how: Option<Expand> = match r.expand { .Some(e) => .Some(e.clone()), .None => if r.chains is .None { .Some(Expand { relations: [] }) } else { .None } }
+        if how is .Some(e) {
+            trails.append_move(expand(s, open, r, e, seeds, mut warnings)?)
+            clock.done("expand", .Some(trails.len()))
+        }
+        if r.chains is .Some(c) {
+            let more = chains(s, open, r, c, seeds, mut warnings)?
+            clock.done("chains", .Some(more.len()))
+            trails.append_move(move more)
+        }
+        rankings.push(told(try graph_ranking(s, q, trails, start, r.fusion_weights.graph, k))?)
+    }
+
+    // Fuse, prefer, rescore.
+    let names: Vec<(Search, str)> = [(x.search, x.space.clone()) for x in rankings]
+    let hits = fuse(copy_rankings(rankings), r.fusion)
+    if r.max_sim is .Some(m) {
+        let few = fuse(copy_rankings(rankings), r.fusion)
+        best(mut few, m.candidates.to_u64())
+        let asked: Vec<norma.core.Hit> = [norma.core.Hit { rec: x.rec, score: x.score } for x in few]
+        let got = told(try max_sim(s, q, m.vector, asked))?
+        names.push((.MaxSim, m.vector.space.clone()))
+        rankings.push(Ranking { search: .MaxSim, space: m.vector.space.clone(), hits: got })
+        hits = fuse(move rankings, r.fusion)
+        clock.done("maxsim", .Some(asked.len()))
+    }
+    let count = hits.len()
+    // A preferred type can lift any hit, and a relation can fall out because of a hidden end, so both need all records.
+    if r.answer_types.len() == 0 && !r.kinds.relation { best(mut hits, r.limit.to_u64()) }
+    clock.done("fuse", .Some(count))
+    let open = q.unfiltered()
+    let chosen = told(try load_hits(s, open, move hits, r.include.vectors))?
+    if r.answer_types.len() > 0 { prefer(s, r.answer_types, mut chosen)? }
+    choose(mut chosen, r.limit.to_u64())
+
+    // Evidence.
+    let places = if r.include.evidence && trails.len() > 0 { told(try path_names(s, open, chosen, trails))? } else { Map.new() }
+    let parents: Vec<Option<norma.core.Record>> = if r.include.parent { told(try parents_of(s, open, chosen))? } else { [.None for _ in chosen] }
+    let linked = links_of(s, open, r, chosen)?
+    let out: Vec<Found> = []
+    let i: u64 = 0
+    for c in move chosen {
+        let found_by: Vec<FoundBy> = [FoundBy { search: names[p.ranking.to_u64()].0, space: names[p.ranking.to_u64()].1.clone(), rank: p.rank, score: p.raw, added: p.added } for p in c.hit.parts]
+        let rec = c.hit.rec.no()
+        let restored = s.gone.find(rec) is .Some(_)
+        out.push(Found { record: c.record, score: c.hit.score, found_by, paths: paths_of(rec, trails, places), parent: parents[i].clone(), linked: linked[i].clone(), restored })
+        i += 1
+    }
+    clock.done("assemble", .Some(out.len()))
+    deadline_told(deadline)?
+    SearchAnswer {
+        snapshot: s.reference(), results: out, warnings,
+        plan: Plan {
+            vector: if r.vectors.len() == 0 { .None } else if scan is .Some(_) || r.exact { .Scan } else { .Clusters },
+            permitted: match scan { .Some(x) => .Some(x.len()), .None => .None }, text: text is .Some(_), shards: s.state.shards.len(),
+        },
+        stages: clock.stages, show_scores: !s.settings.uses_acls || s.settings.strict_bm25,
+    }
+}
+
+pub fn deadline_told(d: norma.core.Deadline) needs { norma.core.Timer } fails { norma.core.Fault } { told(try d.check())? }
+
+priv fn sum_hits(all: [Ranking]) -> u64 {
+    let n: u64 = 0
+    for r in all { n += r.hits.len() }
+    n
+}
+
+priv fn copy_rankings(all: [Ranking]) -> Vec<Ranking> { [Ranking { search: r.search, space: r.space.clone(), weight: r.weight, hits: r.hits.clone() } for r in all] }
+
+priv fn max_sim(s: Snapshot, q: Query, v: norma.core.MultiVector, hits: [norma.core.Hit]) -> Vec<norma.core.Hit> needs { norma.core.TextIndex, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let got = all_of(std.tasks.par_map(shard_list(s)) { n => try max_sim_own(s, q, v, hits, n) })?
+    let out: Vec<norma.core.Hit> = []
+    for one in got { for x in one { out.push(x) } }
+    top(mut out, hits.len())
+    out
+}
+
+priv fn max_sim_own(s: Snapshot, q: Query, v: norma.core.MultiVector, hits: [norma.core.Hit], shard: u64) -> Vec<norma.core.Hit> needs { norma.core.TextIndex } fails { norma.core.IndexError } {
+    let mine = own_hits(s, hits, shard)
+    if mine.len() == 0 { return [] }
+    norma.core.TextIndex.max_sim(s.state.shards[shard], v, mine, mine.len().to_u32(), q.deadline)?
+}
+
+/// Directly linked entities of each result, for `include.linked`: one hop, best first.
+priv fn links_of(s: Snapshot, q: Query, r: SearchRequest, chosen: [Candidate]) -> Vec<Vec<(str, norma.core.Record)>>
+    needs { norma.core.Ontologies, norma.core.GraphIndex, norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let out: Vec<Vec<(str, norma.core.Record)>> = [[] for _ in chosen]
+    let most = r.include.linked.to_u64()
+    let steps = if most > 0 { step_list(s, [], "include.linked")? } else { [] }
+    if chosen.len() == 0 || steps.len() == 0 { return out }
+    let nodes: Vec<norma.core.RecNo> = [c.hit.rec.no() for c in chosen]
+    let ask = norma.core.HopAsk { nodes, steps: steps.clone(), per_node: most, budget: 100_000, at: r.valid_at }
+    let edges: Vec<(u64, norma.core.Edge)> = []
+    for reply in told(try hop_all(s, q, ask))? {
+        let at: u64 = 0
+        for c in reply.counts { for e in reply.edges[at..at + c.edges] { edges.push((c.slot / steps.len(), e)) }; at += c.edges }
+    }
+    edges.sort_by { a, b => a.0.cmp(b.0).then(norma.graph.order(a.1, b.1)) }
+    let kept: Vec<(u64, norma.core.Edge)> = []
+    let had: Vec<u64> = [0 for _ in chosen]
+    for (i, e) in edges { if had[i] < most { had[i] += 1; kept.push((i, e)) } }
+    let ends: Vec<norma.core.RecNo> = [e.node for (_, e) in kept]
+    let relations: Vec<norma.core.RecNo> = [e.relation for (_, e) in kept]
+    let records = told(try visible_records(s, q, ends))?
+    let facts = told(try visible_records(s, q, relations))?
+    for n in 0..kept.len() {
+        if records[n] is .Some(x) { if facts[n] is .Some(f) { if f.body is .Relation(key) { out[kept[n].0].push((key.type_name.clone(), x.clone())) } } }
+    }
+    out
+}
+
+/// Records by number, `None` where the caller may not see one.
+pub fn visible_records(s: Snapshot, q: Query, recs: [norma.core.RecNo]) -> Vec<Option<norma.core.Record>>
+    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let out: Vec<Option<norma.core.Record>> = [.None for _ in recs]
+    let seen: Vec<norma.core.Seen> = []
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    for x in check_all(s, q, recs, false)? { if x is .Some(y) { seen.push(y); at.push(i) }; i += 1 }
+    let n: u64 = 0
+    for r in fetch(s, seen, false)? { out[at[n]] = r.clone(); n += 1 }
+    out
+}
+
+/// The starting node of the path to `found[i]`.
+priv fn start_of(w: norma.graph.Walk, i: u64) -> norma.core.RecNo {
+    let at = i
+    while w.found[at].origin is .Step { back, .. } { at = back }
+    w.found[at].node
+}

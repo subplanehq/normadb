@@ -5,17 +5,12 @@ pub layer norma.core.Commands.Live: norma.core.Commands
     needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.RecordIndex, norma.core.WriterUploads, norma.core.Timer }
 {
     fn plan(ns: str, root: norma.core.Root, c: norma.core.CommandRequest) -> norma.core.Plan fails { norma.core.Fault } {
+        if norma.lifecycle.plan(ns, root, c)? is .Some(p) { return p.clone() }
         match c.command {
-            .CreateBranch { name, from_ref, from_snapshot } => norma.lifecycle.plan_branch(root, name, from_ref, from_snapshot, norma.core.Timer.wall_ns())?,
-            .DropBranch { name } => norma.lifecycle.plan_drop(root, name)?,
-            .Retain { name, branch, expires } => norma.lifecycle.plan_retain(ns, root, name, branch, expires, norma.core.Timer.wall_ns())?,
-            .Release { name } => norma.lifecycle.plan_release(root, name)?,
             .SetAcls { rules } => .Ready(norma.permissions.plan_acls(ns, root, rules)?),
             .Restrict { add, remove } => .Ready(restrict(ns, root, add, remove)?),
-            .Purge { ids, reason } => norma.lifecycle.plan_purge(ns, root, ids, reason, norma.core.Timer.wall_ns())?,
-            .DeclareDestroyed { node, .. } => norma.lifecycle.plan_declare(root, node, c.user, norma.core.Timer.wall_ns())?,
-            // The writer handles these itself.
-            .SetSettings(_) | .LostWrites { .. } | .SetOntology { .. } | .Merge { .. } => fail norma.core.Fault.of(.Internal, "no area plans this command"),
+            // The writer handles the rest itself.
+            _ => fail norma.core.Fault.of(.Internal, "no area plans this command"),
         }
     }
 }

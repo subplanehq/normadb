@@ -136,7 +136,7 @@ priv fn admit_all(mut o: Overlay, g: Ground, w: norma.core.Write, mut k: Work) n
         }
     }
     let scene = Scene { overlay: o, folded: g.folded, purges: g.purges, cache }
-    let more = index_fault(try { provide { norma.core.Neighbourhood.In(scene) } { g.folded.ontology.check(k.touched)? } })?
+    let more = index_fault(try scene.violations(k.touched))?
     for v in more { k.bad.push(v.clone()) }
 }
 

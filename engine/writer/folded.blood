@@ -226,14 +226,14 @@ pub fn Scene.holders(s: Scene, name: str, value: norma.core.Value, many: bool) -
     out
 }
 
-/// What the rule check asks, answered from a scene.
-pub layer norma.core.Neighbourhood.In(s: Scene): norma.core.Neighbourhood needs { Lookups } {
-    fn record(id: norma.core.PublicId) -> Option<norma.core.Record> fails { norma.core.IndexError } {
-        match s.find(id)? { .Some(f) => .Some(f.record.clone()), .None => .None }
-    }
-    fn relation_count(id: norma.core.PublicId, step: norma.core.Step) -> u64 fails { norma.core.IndexError } { s.count(id, step)? }
-    fn unique_holders(property: norma.core.PropNo, value: norma.core.Value) -> Vec<norma.core.PublicId> fails { norma.core.IndexError } {
-        let .Some(p) = s.folded.ontology.property(property) else { return [] }
-        s.holders(p.name, value, p.many)?
-    }
+/// Checks the ontology's rules for these records, as this scene shows them.
+pub fn Scene.violations(s: Scene, touched: [norma.ontology.Touched]) -> Vec<norma.core.Violation> needs { Lookups } fails { norma.core.IndexError } {
+    norma.ontology.check_with(s.folded.ontology, touched, { id => try s.record_of(id) }, { id, step => try s.count(id, step) }, { p, v => try s.holders_of(p, v) })?
+}
+priv fn Scene.record_of(s: Scene, id: norma.core.PublicId) -> Option<norma.core.Record> needs { Lookups } fails { norma.core.IndexError } {
+    match s.find(id)? { .Some(f) => .Some(f.record.clone()), .None => .None }
+}
+priv fn Scene.holders_of(s: Scene, property: norma.core.PropNo, value: norma.core.Value) -> Vec<norma.core.PublicId> needs { Lookups } fails { norma.core.IndexError } {
+    let .Some(p) = s.folded.ontology.property(property) else { return [] }
+    s.holders(p.name, value, p.many)?
 }
