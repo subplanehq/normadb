@@ -1,0 +1,228 @@
+/// Keeps the newest root of each namespace and the snapshots that queries run on. Both are immutable and shared, so a
+/// query never waits for another one.
+namespace norma.query
+
+/// A snapshot and how long this query may use it. Close it when the answer is ready.
+pub linear struct Open {
+    pub snapshot: Shared<Snapshot>
+    pub pin: Pin
+}
+
+pub fn Open.close(move o: Open) { let Open { snapshot, .. } = move o; Shared.release(move snapshot) }
+
+/// Asked right before an answer leaves: an answer from after the lease may miss deleted objects.
+pub fn Pin.finish(p: Pin) needs { norma.core.Timer } fails { norma.core.Fault } {
+    if p.stopped(norma.core.Timer.now_ns()) is .Some(why) { fail why.fault() }
+}
+
+pub shareable service Snapshots {
+    /// The snapshot that a request asks for. `deadline_ns` counts from now.
+    fn open(ns: str, at: ReadAt, deadline_ns: i64) -> Open from {} fails { norma.core.Fault };
+    /// The newest root, for lists of branches and the like. It is at least as new as `at` asks.
+    fn root(ns: str, at: ReadAt) -> Shared<RootState> from {} fails { norma.core.Fault };
+    /// Reads the roots again that are in use and more than a second old. Call it a few times a second.
+    fn tick();
+}
+
+/// What the node knows of one namespace.
+priv linear struct Known {
+    ns: str
+    etag: str
+    view: RootView
+    /// When a query last asked for it.
+    used_ns: i64
+    root: Shared<RootState>
+}
+
+/// A loaded snapshot. A new root always means a new one, because hidden records and access lists come from the root.
+priv linear struct Slot {
+    ns: str
+    commit: norma.core.Id128
+    what: Target
+    snapshot: Shared<Snapshot>
+}
+
+priv linear struct State { known: Vec<Known>, slots: Vec<Slot> }
+
+/// A namespace's root as one query sees it.
+priv linear struct Held { etag: str, view: RootView, root: Shared<RootState> }
+
+/// Snapshots kept in memory. Every branch and retained snapshot in use takes one.
+priv const SLOTS_MAX: u64 = 32
+/// A namespace that nobody asked about for this long isn't checked again until someone does.
+priv const IDLE_NS: i64 = 10_000_000_000
+
+priv fn drop_known(move k: Known) { let Known { root, .. } = move k; Shared.release(move root) }
+priv fn drop_slot(move s: Slot) { let Slot { snapshot, .. } = move s; Shared.release(move snapshot) }
+priv fn drop_held(move s: Held) { let Held { root, .. } = move s; Shared.release(move root) }
+priv fn remove_known(mut s: State, i: u64) { try { drop_known(s.known.swap_remove(i)?) } catch { std.NotFound { .. } => {} } }
+priv fn remove_slot(mut s: State, i: u64) { try { drop_slot(s.slots.swap_remove(i)?) } catch { std.NotFound { .. } => {} } }
+priv fn drop_state(move s: State) {
+    let State { known, slots } = move s
+    Vec.drain_with(move known) { move x => drop_known(move x) }
+    Vec.drain_with(move slots) { move x => drop_slot(move x) }
+}
+priv fn start() -> Shared<Mutex<State>> { Shared.new_mutex<State>(State { known: Vec.new_linear<Known>(), slots: Vec.new_linear<Slot>() }) }
+priv fn stop(move s: Shared<Mutex<State>>) { Shared.release_mutex_with(move s) { move x => drop_state(move x) } }
+
+priv fn look(mut s: State, ns: str, now: i64) -> Option<Held> {
+    for i in 0..s.known.len() {
+        if s.known[i].ns != ns { continue }
+        s.known[i].used_ns = now
+        return .Some(Held { etag: s.known[i].etag.clone(), view: s.known[i].view, root: s.known[i].root.share() })
+    }
+    .None
+}
+
+/// Namespaces whose root is due for another look.
+priv fn due(s: State, now: i64, rules: LeaseRules) -> Vec<str> { [k.ns.clone() for k in s.known if now - k.used_ns < IDLE_NS && now - k.view.sent_ns >= rules.check_ns] }
+
+/// The root hasn't changed since it was read, so its lease starts again.
+priv fn renew(mut s: State, ns: str, etag: str, sent: i64) {
+    for i in 0..s.known.len() { if s.known[i].ns == ns && s.known[i].etag == etag { s.known[i].view = s.known[i].view.learn(s.known[i].view.seq, sent) } }
+}
+
+/// Takes in a newer root. An older one that arrives late is dropped.
+priv fn learn(mut s: State, ns: str, etag: str, seq: norma.core.Seq, sent: i64, now: i64, move root: Shared<RootState>) {
+    for i in 0..s.known.len() {
+        if s.known[i].ns != ns { continue }
+        if seq < s.known[i].view.seq { Shared.release(move root); return }
+        remove_known(mut s, i)
+        break
+    }
+    s.known.push_linear(Known { ns: ns.clone(), etag: etag.clone(), view: RootView { seq, sent_ns: sent }, used_ns: now, root: move root })
+    // Snapshots of older roots are of no use to new queries.
+    let i: u64 = 0
+    while i < s.slots.len() { if s.slots[i].ns == ns { remove_slot(mut s, i) } else { i += 1 } }
+}
+
+priv fn forget_ns(mut s: State, ns: str) {
+    let i: u64 = 0
+    while i < s.known.len() { if s.known[i].ns == ns { remove_known(mut s, i) } else { i += 1 } }
+    let j: u64 = 0
+    while j < s.slots.len() { if s.slots[j].ns == ns { remove_slot(mut s, j) } else { j += 1 } }
+}
+
+priv fn cached(s: State, ns: str, commit: norma.core.Id128, what: Target) -> Option<Shared<Snapshot>> {
+    for x in s.slots { if x.ns == ns && x.commit == commit && x.what == what { return .Some(x.snapshot.share()) } }
+    .None
+}
+
+priv fn keep(mut s: State, ns: str, commit: norma.core.Id128, what: Target, move snapshot: Shared<Snapshot>) {
+    if s.slots.len() >= SLOTS_MAX { remove_slot(mut s, 0) }
+    s.slots.push_linear(Slot { ns: ns.clone(), commit, what: what.clone(), snapshot: move snapshot })
+}
+
+priv fn read_root(ns: str, etag: str) -> Option<norma.core.Object> needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    if etag.is_empty() { .Some(norma.core.ObjectStore.get(norma.core.root_key(ns), .All)?) } else { norma.core.ObjectStore.get_if_changed(norma.core.root_key(ns), etag)? }
+}
+
+/// Asks the bucket for the root, and takes in what it answers. `known` is the commit behind `etag`.
+priv fn check_root(state: Shared<Mutex<State>>, ns: str, etag: str, known: norma.core.Seq) needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.Timer } fails { norma.core.Fault } {
+    // The lease counts from before the request, because the root may be replaced at any time after it.
+    let sent = norma.core.Timer.now_ns()
+    let got: Result<Option<norma.core.Object>, norma.core.StoreError> = try read_root(ns, etag)
+    let found: Option<norma.core.Object> = match move got {
+        .Ok(x) => x,
+        .Err(.Missing) => { Shared.with_mutex(state) { mut s => forget_ns(mut s, ns) }; fail norma.core.Fault.of(.NamespaceNotFound, "there is no such namespace") },
+        .Err(_) => fail norma.core.Fault.of(.StorageUnavailable, "the storage can't be reached"),
+    }
+    let .Some(o) = found else { Shared.with_mutex(state) { mut s => renew(mut s, ns, etag, sent) }; return }
+    let root = norma.core.Root.decode(o.body) catch { norma.core.Damaged { .. } => fail norma.core.Fault.of(.DamagedObject, "stored data is damaged") }
+    let ready = told(try open_root(ns, root))?
+    // Condemned objects may still be read for a while, but nothing new will need them.
+    for c in ready.root.condemned {
+        if c.seq <= known { continue }
+        let ids: Result<Vec<norma.core.ObjectId>, norma.core.IndexError> = try read_rows(ns, c.objects)
+        let old: Vec<norma.core.ObjectId> = told(move ids)?
+        norma.core.Blocks.forget(ns, old)
+    }
+    let seq = ready.root.seq
+    let shared = Shared.new(move ready)
+    let now = norma.core.Timer.now_ns()
+    Shared.with_mutex(state) { mut s => learn(mut s, ns, o.etag, seq, sent, now, move shared) }
+}
+
+/// The root to use for a query, checked first where the rules ask for it.
+priv fn root_for(state: Shared<Mutex<State>>, ns: str, at: ReadAt, rules: LeaseRules) -> Held needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.Timer } fails { norma.core.Fault } {
+    let now = norma.core.Timer.now_ns()
+    let etag = ""
+    let known = norma.core.Seq { n: 0 }
+    let had: Option<Held> = Shared.with_mutex(state) { mut s => look(mut s, ns, now) }
+    match move had {
+        .Some(x) => {
+            if ready(x, now, at, now, rules) { return move x }
+            etag = x.etag.clone()
+            known = x.view.seq
+            drop_held(move x)
+        },
+        .None => {},
+    }
+    check_root(state, ns, etag, known)?
+    let after = norma.core.Timer.now_ns()
+    let got: Option<Held> = Shared.with_mutex(state) { mut s => look(mut s, ns, after) }
+    match move got {
+        .Some(x) => {
+            // The answer may have taken so long that its root is too old again.
+            if ready(x, after, ReadAt { min_seq: .None, ..at.clone() }, now, rules) { return move x }
+            let acls = Shared.with(x.root) { r => r.root.settings.uses_acls }
+            drop_held(move x)
+            if acls { fail norma.core.Fault.of(.PermissionsStale, "the newest permissions couldn't be read in time") }
+            fail norma.core.Fault.of(.StorageUnavailable, "the storage is too slow")
+        },
+        .None => fail norma.core.Fault.of(.NamespaceNotFound, "there is no such namespace"),
+    }
+}
+
+/// `asked` is when the query arrived, for a `latest` read.
+priv fn ready(x: Held, now: i64, at: ReadAt, asked: i64, rules: LeaseRules) -> bool {
+    let want = Freshness {
+        acls: Shared.with(x.root) { r => r.root.settings.uses_acls }, asked_since_ns: if at.latest { .Some(asked) } else { .None },
+        min_seq: at.min_seq ?? norma.core.Seq { n: 0 },
+    }
+    match x.view.readiness(now, want, rules) { .CheckFirst => false, _ => true }
+}
+
+priv fn open_with(state: Shared<Mutex<State>>, x: Held, ns: str, at: ReadAt) -> Shared<Snapshot> needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex } fails { norma.core.Fault } {
+    let found: Result<(norma.core.Id128, Target), norma.core.Fault> = Shared.with(x.root) { r => try { (r.root.commit, r.find(at)?) } }
+    let (commit, what) = match move found { .Ok(t) => t, .Err(e) => fail e }
+    let old: Option<Shared<Snapshot>> = Shared.with_mutex(state) { mut s => cached(s, ns, commit, what) }
+    match move old { .Some(s) => return move s, .None => {} }
+    let new: Result<Snapshot, norma.core.Fault> = Shared.with(x.root) { r => try load(ns, r, what) }
+    let made = match move new { .Ok(s) => Shared.new(move s), .Err(e) => fail e }
+    let mine = made.share()
+    Shared.with_mutex(state) { mut s => keep(mut s, ns, commit, what, move made) }
+    mine
+}
+
+pub layer Snapshots.Live(rules: LeaseRules): Snapshots needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex, norma.core.Timer } {
+    let state: Shared<Mutex<State>> = start()
+    defer stop(move state)
+    fn open(ns: str, at: ReadAt, deadline_ns: i64) -> Open fails { norma.core.Fault } {
+        let from = norma.core.Timer.now_ns()
+        let x = root_for(state, ns, at, rules)?
+        let pin = x.view.pin(from, deadline_ns, rules)
+        let got: Result<Shared<Snapshot>, norma.core.Fault> = try open_with(state, x, ns, at)
+        drop_held(move x)
+        match move got { .Ok(snapshot) => Open { snapshot: move snapshot, pin }, .Err(e) => fail e }
+    }
+    fn root(ns: str, at: ReadAt) -> Shared<RootState> fails { norma.core.Fault } {
+        let Held { view, root, .. } = move root_for(state, ns, at, rules)?
+        if at.min_seq is .Some(least) { if view.seq < least { Shared.release(move root); fail norma.core.Fault.of(.Behind, "this commit hasn't arrived here yet") } }
+        root
+    }
+    fn tick() {
+        let now = norma.core.Timer.now_ns()
+        let all: Vec<str> = Shared.with_mutex(state) { mut s => due(s, now, rules) }
+        for ns in all {
+            let (etag, known): (str, norma.core.Seq) = Shared.with_mutex(state) { mut s => version_of(s, ns) }
+            // A query that needs a newer root asks again and gets the error itself.
+            try { check_root(state, ns, etag, known)? } catch { norma.core.Fault { .. } => {} }
+        }
+    }
+}
+
+priv fn version_of(s: State, ns: str) -> (str, norma.core.Seq) {
+    for k in s.known { if k.ns == ns { return (k.etag.clone(), k.view.seq) } }
+    ("", norma.core.Seq { n: 0 })
+}

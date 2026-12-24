@@ -66,3 +66,47 @@ test "headers never give a right that the key lacks" {
         ok
     }
 }
+
+test "a folded line or one without a colon is refused, because it could hold the rest of a group list" {
+    assert refused("X-Norma-Groups: a\r\n ,contractors\r\n") == .Some(.BadRequest)
+    assert refused("X-Norma-Groups: a\r\n\t,contractors\r\n") == .Some(.BadRequest)
+    assert refused("X-Norma-Groups: a\r\n,contractors\r\n") == .Some(.BadRequest)
+}
+
+test "a registered caller that wasn't looked up is refused, not treated as nobody" {
+    assert refused("X-Norma-Caller: abc\r\n") == .Some(.UnknownCaller)
+}
+
+test "a registered caller gets only what the key in use has" {
+    let wide = Registered { user: .Some("Ann"), groups: ["staff"], rights: .Some(Rights.all()) }
+    let only = Identity.read("X-Norma-Caller: abc\r\n")?
+    let c = identify_registered(key(true), only, wide)?
+    assert c.rights.names() == ["read", "write"] && c.namespaces == ["acme"] && c.groups == .Some(["staff"])
+    assert identify_registered(key(true), only, Registered { user: .None, groups: [], rights: .Some(Rights.none().with(.Read)) })?.rights.names() == ["read"]
+    assert (try { let _ = identify_registered(key(false), only, wide)?; false } catch { norma.core.Fault { code, .. } => code == .CallerNotAllowed })
+    let both = Identity.read("X-Norma-Caller: abc\r\nX-Norma-Groups: board\r\n")?
+    assert (try { let _ = identify_registered(key(true), both, wide)?; false } catch { norma.core.Fault { code, .. } => code == .BadRequest })
+}
+
+test "an empty namespace list covers nothing" {
+    let c = who("Host: x\r\n")?
+    c.namespaces = []
+    assert !c.covers("acme")
+    c.namespaces = [EVERY]
+    assert c.covers("acme")
+}
+
+test "registering the same caller again gives the same ID, which ends after an hour" {
+    provide { norma.core.Timer.Sim(1) } {
+        provide { Callers.Live } {
+            let a = Registered { user: .None, groups: ["a", "b"], rights: .None }
+            let id = Callers.register(a)
+            assert Callers.register(a) == id
+            assert Callers.register(Registered { user: .None, groups: ["ab"], rights: .None }) != id
+            assert Callers.register(Registered { user: .Some(""), groups: ["a", "b"], rights: .None }) != id
+            assert Callers.find(id) == .Some(a)
+            norma.core.TimerControl.advance(3_600_000_000_001)
+            assert Callers.find(id) is .None
+        }
+    }
+}
