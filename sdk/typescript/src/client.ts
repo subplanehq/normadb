@@ -400,7 +400,7 @@ export class Namespace {
   /** Merge exactly the two versions that were reviewed. This is the approval. */
   merge(
     branch: string, request: t.MergeRequest, options?: ChangeOptions,
-  ): Promise<t.Changed & { applied: t.Counts }> {
+  ): Promise<t.Changed & { applied: t.Counts | null }> {
     return this.#change("POST", `/branches/${segment(branch)}/merge`, request, options);
   }
 
