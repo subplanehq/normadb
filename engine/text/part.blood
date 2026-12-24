@@ -1,0 +1,312 @@
+/// A stored part: every posting of a set of records, ordered by term.
+///
+/// Records have local numbers inside a part: 0 is the one with the lowest record number, and so on.
+/// Without gaps, blocks are smaller and more of them are bitmaps.
+namespace norma.text
+
+priv const MAGIC: u32 = 827872334
+/// The directory: what the two sections hold, where they are and their checksums.
+pub const HEADER: u64 = 192
+priv const INFO: u64 = 24
+
+/// Terms with fewer records are counted posting by posting, which is fast enough.
+pub const COUNT_FROM: u64 = 16384
+
+@derive(Eq, Show)
+pub enum PartError { Damaged { why: str } }
+
+/// The tables of the main section, in stored order.
+///
+/// 0 name ends, 1 names, 2 term table, 3 block directories, 4 best impacts, 5 postings, 6 numbers
+/// per ACL of common terms, 7 text lengths, 8 ACL of each record, 9 passages per ACL, 10 tokens per
+/// ACL, 11 record numbers. The second section has 12 position offsets and 13 positions.
+priv const TABLES: u64 = 14
+priv const MAIN: u64 = 12
+
+/// Writes a part. Call `term` in ascending order of the names, then `finish`.
+pub struct PartWriter {
+    priv codec: Codec, priv acl: Vec<u32>, priv acls: u64, priv count_from: u64,
+    priv passages: u64, priv tokens: u64, priv terms: u64,
+    priv ends: std.bytes.Bytes, priv names: std.bytes.Bytes, priv info: std.bytes.Bytes,
+    priv blocks: TermBytes, priv per_acl: std.bytes.Bytes,
+    priv lens: Vec<u32>, priv recs: Vec<u64>, priv last: Vec<u8>, priv tally: Vec<u64>,
+}
+
+/// `lens[r]` is record `r`'s length in tokens. `acl[r]` is the number of its access list. `recs` are
+/// the record numbers, ascending. Terms in `count_from` records or more get their numbers per ACL.
+pub fn PartWriter.new(codec: Codec, move recs: Vec<u64>, move lens: Vec<u32>, move acl: Vec<u32>, count_from: u64) -> PartWriter {
+    assert lens.len() == acl.len() && lens.len() == recs.len()
+    for i in 1..recs.len() { assert recs[i - 1] < recs[i] }
+    let most: u32 = 0
+    for a in acl { most = std.num.max(most, a) }
+    let passages: u64 = 0
+    let tokens: u64 = 0
+    for n in lens { if n > 0 { passages += 1; tokens += n.to_u64() } }
+    let b = TermBytes {
+        dir: std.bytes.Bytes.new(), best: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(),
+        spot_dir: std.bytes.Bytes.new(), spots: std.bytes.Bytes.new(),
+    }
+    PartWriter {
+        codec, acl: move acl, acls: most.to_u64() + 1, count_from, passages, tokens, terms: 0,
+        ends: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), info: std.bytes.Bytes.new(),
+        blocks: move b, per_acl: std.bytes.Bytes.new(), lens: move lens, recs: move recs, last: [], tally: [],
+    }
+}
+
+priv fn push_info(mut w: PartWriter, df: u64) {
+    w.info.push_u32_le(df.to_u32())
+    let places = [
+        w.blocks.dir.len() / 16, w.blocks.best.len() / 2, w.blocks.data.len() / 4, w.per_acl.len() / 8,
+        w.blocks.spots.len() / 4,
+    ]
+    for x in places {
+        assert x <= 4294967295
+        w.info.push_u32_le(x.to_u32())
+    }
+}
+
+/// Adds a term. `docs` ascends, and there is at least one.
+pub fn PartWriter.term(mut w: PartWriter, name: [u8], docs: [u32], imps: [u16], spots: Spots) {
+    assert docs.len > 0
+    assert w.terms == 0 || std.slice.cmp(w.last, name) is .Less
+    w.last.clear()
+    for x in name { w.last.push(x) }
+    push_info(mut w, docs.len)
+    w.names.push_bytes(name)
+    w.ends.push_u32_le(w.names.len().to_u32())
+    write_term(w.codec, docs, imps, spots, mut w.blocks)
+    while w.blocks.data.len() % 4 != 0 { w.blocks.data.push_byte(0) }
+    while w.blocks.spots.len() % 4 != 0 { w.blocks.spots.push_byte(0) }
+    if docs.len >= w.count_from {
+        w.tally.clear()
+        for _ in 0..w.acls { w.tally.push(0) }
+        for d in docs { w.tally[w.acl[d.to_u64()].to_u64()] += 1 }
+        write_per_acl(w.tally, mut w.per_acl)
+    }
+    w.terms += 1
+}
+
+pub fn PartWriter.finish(move w: PartWriter) -> Vec<u8> {
+    push_info(mut w, 0)
+    let lens = std.bytes.Bytes.with_capacity(w.lens.len() * 4)
+    for n in w.lens { lens.push_u32_le(n) }
+    let acl = std.bytes.Bytes.with_capacity(w.acl.len() * 4)
+    for a in w.acl { acl.push_u32_le(a) }
+    let docs: Vec<u64> = Vec.filled(w.acls, 0)
+    let toks: Vec<u64> = Vec.filled(w.acls, 0)
+    for r in 0..w.lens.len() {
+        if w.lens[r] > 0 {
+            let a = w.acl[r].to_u64()
+            docs[a] += 1
+            toks[a] += w.lens[r].to_u64()
+        }
+    }
+    let acl_docs = std.bytes.Bytes.new()
+    write_per_acl(docs, mut acl_docs)
+    let acl_toks = std.bytes.Bytes.new()
+    write_per_acl(toks, mut acl_toks)
+    let recs = std.bytes.Bytes.with_capacity(w.recs.len() * 8)
+    for r in w.recs { recs.push_u64_le(r) }
+    let sizes = [
+        w.ends.len(), w.names.len(), w.info.len(), w.blocks.dir.len(), w.blocks.best.len(), w.blocks.data.len(),
+        w.per_acl.len(), lens.len(), acl.len(), acl_docs.len(), acl_toks.len(), recs.len(),
+        w.blocks.spot_dir.len(), w.blocks.spots.len(),
+    ]
+    let total: u64 = HEADER
+    for n in sizes { total += n }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(match w.codec { .Text => 1, .Sparse => 2 })
+    out.push_u64_le(w.passages)
+    out.push_u64_le(w.tokens)
+    out.push_u64_le(w.terms)
+    let end: u64 = 0
+    for n in sizes { end += n; out.push_u64_le(end) }
+    let crc_at = out.len()
+    while out.len() < HEADER { out.push_byte(0) }
+    out.push_bytes(w.ends)
+    out.push_bytes(w.names)
+    out.push_bytes(w.info)
+    out.push_bytes(w.blocks.dir)
+    out.push_bytes(w.blocks.best)
+    out.push_bytes(w.blocks.data)
+    out.push_bytes(w.per_acl)
+    out.push_bytes(lens)
+    out.push_bytes(acl)
+    out.push_bytes(acl_docs)
+    out.push_bytes(acl_toks)
+    out.push_bytes(recs)
+    let main = out.len()
+    out.push_bytes(w.blocks.spot_dir)
+    out.push_bytes(w.blocks.spots)
+    let main_crc = std.hash.crc32(out.view_of()[HEADER..main])
+    let spots_crc = std.hash.crc32(out.view_of()[main..out.len()])
+    out.put_u32_le(crc_at, main_crc)
+    out.put_u32_le(crc_at + 4, spots_crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The directory of a stored part, decoded.
+pub struct PartDirectory {
+    priv ends: [u64; 14], priv crcs: [u32; 2],
+    pub codec: Codec, pub passages: u64, pub tokens: u64, pub terms: u64,
+}
+
+pub fn PartDirectory.open(bytes: [u8]) -> PartDirectory fails { PartError } {
+    if bytes.len < HEADER || std.bytes.load_u32_le(bytes, 0) != MAGIC { fail .Damaged("not a text part") }
+    let codec: Codec = match std.bytes.load_u32_le(bytes, 4) {
+        1 => .Text,
+        2 => .Sparse,
+        _ => fail .Damaged("unknown codec"),
+    }
+    let ends: [u64; 14] = [0; 14]
+    for i in 0..TABLES {
+        ends[i] = std.bytes.load_u64_le(bytes, 32 + i * 8)
+        // The limit keeps the sums below from overflowing.
+        if ends[i] > 1099511627776 || (i > 0 && ends[i] < ends[i - 1]) { fail .Damaged("table range") }
+    }
+    let crcs = [std.bytes.load_u32_le(bytes, 32 + TABLES * 8), std.bytes.load_u32_le(bytes, 36 + TABLES * 8)]
+    PartDirectory {
+        ends, crcs, codec, passages: std.bytes.load_u64_le(bytes, 8), tokens: std.bytes.load_u64_le(bytes, 16),
+        terms: std.bytes.load_u64_le(bytes, 24),
+    }
+}
+
+/// Where the main section is, if the directory is at `at` of the object.
+pub fn PartDirectory.body(d: PartDirectory, at: u64) -> norma.core.Section {
+    norma.core.Section { at: at + HEADER, len: d.ends[MAIN - 1], crc: d.crcs[0] }
+}
+/// Where the positions are.
+pub fn PartDirectory.spots(d: PartDirectory, at: u64) -> norma.core.Section {
+    norma.core.Section { at: at + HEADER + d.ends[MAIN - 1], len: d.ends[TABLES - 1] - d.ends[MAIN - 1], crc: d.crcs[1] }
+}
+
+/// A part that is read in place.
+pub struct TextPart {
+    priv ends: [u8], priv names: [u8], priv info: [u8], priv dir: [u8], priv best: [u8],
+    priv data: [u8], priv per_acl: [u8], priv lens: [u8], priv acl: [u8],
+    priv acl_docs: [u8], priv acl_toks: [u8], priv recs: [u8],
+    pub codec: Codec, pub passages: u64, pub tokens: u64, pub terms: u64,
+    /// Number of local records.
+    pub records: u64,
+}
+
+@inline priv fn PartDirectory.table(d: PartDirectory, main: [u8], i: u64) -> [u8] from { main } { main[if i == 0 { 0 } else { d.ends[i - 1] }..d.ends[i]] }
+
+/// Opens a main section. This looks only at the sizes. Bytes that this process hasn't seen before
+/// need `check` too, once.
+pub fn TextPart.open(d: PartDirectory, main: [u8]) -> TextPart from { main } fails { PartError } {
+    if main.len != d.ends[MAIN - 1] { fail .Damaged("section length") }
+    let p = TextPart {
+        ends: d.table(main, 0), names: d.table(main, 1), info: d.table(main, 2), dir: d.table(main, 3), best: d.table(main, 4),
+        data: d.table(main, 5), per_acl: d.table(main, 6), lens: d.table(main, 7), acl: d.table(main, 8),
+        acl_docs: d.table(main, 9), acl_toks: d.table(main, 10), recs: d.table(main, 11),
+        codec: d.codec, passages: d.passages, tokens: d.tokens, terms: d.terms, records: d.table(main, 7).len / 4,
+    }
+    if p.ends.len % 4 != 0 || p.ends.len / 4 != p.terms || p.info.len != (p.terms + 1) * INFO || p.lens.len % 4 != 0
+        || p.acl.len != p.records * 4 || p.recs.len != p.records * 8 { fail .Damaged("table size") }
+    p
+}
+
+/// Opens a whole part, as `PartWriter.finish` gives it.
+pub fn TextPart.of(bytes: [u8]) -> TextPart fails { PartError } {
+    let d = PartDirectory.open(bytes)?
+    let s = d.body(0)
+    if s.at + s.len > bytes.len { fail .Damaged("cut short") }
+    TextPart.open(d, bytes[s.at..s.at + s.len])?
+}
+
+/// Reads all of it once and refuses anything that a search couldn't read safely. After this, no
+/// search over these bytes can trap.
+pub fn TextPart.check(p: TextPart) fails { PartError } {
+    for r in 1..p.records { if p.rec(r) <= p.rec(r - 1) { fail .Damaged("record order") } }
+    if p.records > 0 && p.rec(p.records - 1) >= norma.core.SET_RECORDS_MAX { fail .Damaged("record number") }
+    let limits = [p.dir.len / 16, p.best.len / 2, p.data.len / 4, p.per_acl.len / 8, 4294967295]
+    let from: u64 = 0
+    for i in 0..p.terms {
+        let end = std.bytes.load_u32_le(p.ends, i * 4).to_u64()
+        if end < from || end > p.names.len { fail .Damaged("name range") }
+        from = end
+        for f in 1..6 {
+            if p.place(i, f, 1) > p.place(i + 1, f, 1) || p.place(i + 1, f, 1) > limits[f - 1] { fail .Damaged("term range") }
+        }
+        if i > 0 && !(std.slice.cmp(p.name(i - 1), p.name(i)) is .Less) { fail .Damaged("term order") }
+        let t = p.term_at(i)
+        if !t.check(p.records) || !check_per_acl(t.acls) { fail .Damaged("postings") }
+    }
+    if !check_per_acl(p.acl_docs) || !check_per_acl(p.acl_toks) { fail .Damaged("numbers per access list") }
+}
+
+/// The name of term `i`.
+pub fn TextPart.name(p: TextPart, i: u64) -> [u8] {
+    let from = if i == 0 { 0 } else { std.bytes.load_u32_le(p.ends, i * 4 - 4).to_u64() }
+    p.names[from..std.bytes.load_u32_le(p.ends, i * 4).to_u64()]
+}
+
+@inline priv fn TextPart.place(p: TextPart, i: u64, field: u64, unit: u64) -> u64 { std.bytes.load_u32_le(p.info, i * INFO + field * 4).to_u64() * unit }
+
+/// The postings of term `i`.
+pub fn TextPart.term_at(p: TextPart, i: u64) -> Term {
+    Term {
+        codec: p.codec, df: p.place(i, 0, 1),
+        dir: p.dir[p.place(i, 1, 16)..p.place(i + 1, 1, 16)],
+        best: p.best[p.place(i, 2, 2)..p.place(i + 1, 2, 2)],
+        data: p.data[p.place(i, 3, 4)..p.place(i + 1, 3, 4)],
+        acls: p.per_acl[p.place(i, 4, 8)..p.place(i + 1, 4, 8)],
+    }
+}
+
+/// Positions of a term that a phrase needs, and the part's position section.
+pub struct TermSpots { priv dir: [u8], priv bytes: [u8] }
+
+/// `spots` is the whole section. `.None` if it doesn't belong to this part.
+pub fn TextPart.spots_at(p: TextPart, spots: [u8], i: u64) -> Option<TermSpots> from { spots } {
+    let at = p.dir.len / 4
+    if spots.len < at { return .None }
+    let bytes = spots[at..spots.len]
+    if p.place(i + 1, 5, 4) > bytes.len || p.place(i, 5, 4) > p.place(i + 1, 5, 4) { return .None }
+    .Some(TermSpots { dir: spots[p.place(i, 1, 4)..p.place(i + 1, 1, 4)], bytes: bytes[p.place(i, 5, 4)..p.place(i + 1, 5, 4)] })
+}
+
+/// The encoded postings of block `b`. Read them in order.
+pub fn TermSpots.block(s: TermSpots, b: u64) -> Varints from { s } {
+    let at = std.num.min(std.bytes.load_u32_le(s.dir, b * 4).to_u64(), s.bytes.len)
+    Varints { bytes: s.bytes, at }
+}
+
+/// The number of a term, by name.
+pub fn TextPart.find(p: TextPart, name: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = p.terms
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.slice.cmp(p.name(mid), name) {
+            .Less => lo = mid + 1,
+            .Equal => return .Some(mid),
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+/// The local number of a record.
+pub fn TextPart.local(p: TextPart, rec: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = p.records
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.rec(mid) < rec { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.records && p.rec(lo) == rec { .Some(lo) } else { .None }
+}
+
+/// A record's length in tokens.
+@inline pub fn TextPart.length(p: TextPart, r: u64) -> u32 { std.bytes.load_u32_le(p.lens, r * 4) }
+/// The record number of local record `r`.
+@inline pub fn TextPart.rec(p: TextPart, r: u64) -> u64 { std.bytes.load_u64_le(p.recs, r * 8) }
+/// A record's ACL number when the part was written.
+@inline pub fn TextPart.acl_of(p: TextPart, r: u64) -> u32 { std.bytes.load_u32_le(p.acl, r * 4) }
+/// Passages and tokens of the permitted ACLs, as the part was written.
+pub fn TextPart.stats_in(p: TextPart, allowed: [u64]) -> FieldStats {
+    FieldStats { docs: sum_allowed(p.acl_docs, allowed), tokens: sum_allowed(p.acl_toks, allowed) }
+}

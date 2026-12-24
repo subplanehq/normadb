@@ -1,0 +1,181 @@
+/// Commands:
+///   build PASSAGES COUNT ACLS PART   one passage per line. ACLS is `shared` or `own`
+///   run PART ACLS QUESTIONS COUNT K
+/// Set BLOOD_THREADS to choose the number of cores.
+namespace bench.text
+
+pub fn say(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)? } catch { _ => {} } }
+
+priv struct Rng { s: u64 }
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 7
+    r.s ^= r.s << 17
+    r.s >> 8
+}
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+priv fn Rng.unit(mut r: Rng) -> f64 { (r.next() % 1000000007).to_f64() / 1000000007.0 }
+
+priv const GROUPS: u64 = 10000
+priv const NO_GROUP: u16 = 65535
+
+/// The access lists of spike 5: 1 to 5 groups each, some popular, and a denied group for 1 in 20.
+priv struct Lists { groups: Vec<[u16; 6]>, deny: Vec<u16> }
+
+priv fn pick_group(mut r: Rng) -> u16 {
+    let top = std.f64.ln((GROUPS + 10).to_f64() / 10.0)
+    let i = (10.0 * std.f64.exp(r.unit() * top) - 10.0).to_u64()
+    std.num.clamp(i, 1, GROUPS - 1).to_u16()
+}
+
+priv fn draw_lists(n: u64, mut r: Rng) -> Lists {
+    let l = Lists { groups: [[NO_GROUP; 6]], deny: [NO_GROUP] }
+    for _ in 1..n {
+        let g: [u16; 6] = [NO_GROUP; 6]
+        for i in 0..1 + r.below(5) { g[i] = pick_group(mut r) }
+        if r.below(10) == 0 { g[5] = 0 }
+        l.groups.push(g)
+        l.deny.push(if r.below(20) == 0 { pick_group(mut r) } else { NO_GROUP })
+    }
+    l
+}
+
+/// `k` groups plus "everyone". Weight is the square root of a group's popularity.
+priv fn permitted(l: Lists, k: u64, mut r: Rng) -> norma.core.AclSet {
+    let mine: Vec<bool> = Vec.filled(65536, false)
+    mine[0] = true
+    let lo = std.f64.sqrt(10.0)
+    let hi = std.f64.sqrt((GROUPS + 10).to_f64())
+    let got: u64 = 0
+    while got < k {
+        let x = lo + r.unit() * (hi - lo)
+        let g = std.num.min((x * x - 10.0).to_u64(), GROUPS - 1)
+        if !mine[g] { mine[g] = true; got += 1 }
+    }
+    let out: Vec<u64> = Vec.filled(l.deny.len() / 64 + 1, 0)
+    for a in 1..l.deny.len() {
+        let any = false
+        for g in l.groups[a] { if g != NO_GROUP && mine[g.to_u64()] { any = true } }
+        if any && !(l.deny[a] != NO_GROUP && mine[l.deny[a].to_u64()]) { out[a / 64] |= 1u64 << (a % 64) }
+    }
+    norma.core.AclSet.from_words(move out)
+}
+
+priv fn acl_count(shape: str, passages: u64) -> u64 { if shape == "own" { passages + 1 } else { passages / 15 + 2 } }
+
+priv fn build(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[1]))?
+    defer { try { std.ReadMap.close(move map)? } catch { _ => {} } }
+    let text = map.view_of()
+    let count = std.num.parse_u64(a[2])?
+    let acls = acl_count(a[3], count)
+    let t0 = std.perf.now_ns()
+    let v = norma.text.Inverter.new(.Text, norma.core.Id128 { hi: 7, lo: 9 })
+    let r = Rng { s: 20261223 }
+    let at: u64 = 0
+    let acl: u32 = 1
+    let left: u64 = 0
+    // Pieces of the file come from all over Wikipedia, so the first lines are a fair sample only if
+    // they are taken from every piece: take each line with the same chance.
+    let lines: u64 = 0
+    for c in text { if c == '\n' { lines += 1 } }
+    let taken: u64 = 0
+    let seen: u64 = 0
+    while at < text.len && taken < count {
+        let end = at
+        while text[end] != '\n' { end += 1 }
+        // Runs of 50 passages, so that neighbours stay neighbours.
+        if (seen / 50 * 2654435761) % 1000 * lines < count * 1000 || lines - seen <= count - taken {
+            if left == 0 {
+                let u = r.unit()
+                acl = 1 + std.num.min((u * u * (acls - 1).to_f64()).to_u64(), acls - 2).to_u32()
+                left = 1 + (-20.0 * std.f64.ln(1.0 - r.unit() * 0.999999)).to_u64()
+            }
+            left -= 1
+            v.begin(taken, if a[3] == "own" { taken.to_u32() + 1 } else { acl })
+            v.text("text", text[at..end])
+            taken += 1
+        }
+        seen += 1
+        at = end + 1
+    }
+    let t1 = std.perf.now_ns()
+    let bytes = norma.text.Inverter.finish(move v)
+    say("passages=$taken acls=$acls tokenize_ms=${(t1 - t0) / 1000000} write_ms=${(std.perf.now_ns() - t1) / 1000000} part_mb=${bytes.len() / 1000000}\n")
+    std.sys.Fs.write(a[4], bytes)?
+}
+
+priv fn pct(mut xs: Vec<u64>, p: u64) -> str {
+    xs.sort()
+    let v = xs[std.num.max((xs.len() * p + 99) / 100, 1) - 1] / 1000
+    let frac = "${v % 1000}"
+    while frac.len() < 3 { frac = "0$frac" }
+    "${v / 1000}.$frac"
+}
+
+priv fn run(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, norma.core.Timer, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, norma.text.PartError, norma.core.IndexError } {
+    let bytes = std.sys.Fs.read(a[1])?
+    let d = norma.text.PartDirectory.open(bytes)?
+    let body = d.body(0)
+    let p = norma.text.TextPart.open(d, bytes.view_of()[body.at..body.at + body.len])?
+    let t0 = std.perf.now_ns()
+    p.check()?
+    let check_ms = (std.perf.now_ns() - t0) / 1000000
+    let questions = std.sys.Fs.read_text(a[3])?.lines()
+    let count = std.num.parse_u64(a[4])?
+    let k = std.num.parse_u64(a[5])?
+    let r = Rng { s: 777 }
+    let lists = draw_lists(acl_count(a[2], p.records), mut r)
+    let folded = norma.core.AclColumn.new()
+    for i in 0..p.records { folded.set(norma.core.RecNo.of(p.rec(i)), norma.core.AclNo { n: p.acl_of(i) }) }
+    let tail = norma.core.TailAcls.new()
+    let nothing = norma.core.RecordSet.new()
+    say("passages=${p.records} tokens=${p.tokens} terms=${p.terms} k=$k questions=$count cores=${std.tasks.Tasks.width()} check_ms=$check_ms\n")
+    let far = norma.core.Deadline { at_ns: 9000000000000000000 }
+    for groups in [1u64, 10, 100, 1000] {
+        let all: Vec<u64> = []
+        let look: Vec<u64> = []
+        let stats: Vec<u64> = []
+        let find: Vec<u64> = []
+        let visible: u64 = 0
+        let mine = norma.core.AclSet.new()
+        for q in 0..count {
+            if q % 50 == 0 { mine = permitted(lists, groups, mut r) }
+            let scope = norma.core.Scope.head(.Some(mine), norma.core.Acls.of(folded, tail), nothing)
+            let line = questions[(q * 7919 + groups) % questions.len()]
+            let t0 = std.perf.now_ns()
+            let plan = norma.text.Plan.of(norma.core.TextQuery { text: line.clone(), fields: [], match_all: false })
+            let terms = plan.terms(p)
+            let t1 = std.perf.now_ns()
+            let n = norma.text.strict_counts(p, terms, scope, p.gone(scope, nothing), nothing, far)?
+            let t2 = std.perf.now_ns()
+            let top = norma.text.Top.new(k)
+            let weights = plan.weights(norma.core.Settings.new(true), n)
+            if plan.wanted(p, [], weights) is .Some(w) { for x in norma.text.search(p, w, scope, nothing, far, top)? { top.offer(x) } }
+            let best = top.sorted()
+            let t3 = std.perf.now_ns()
+            let _ = best.len().black_box()
+            find.push(t1 - t0)
+            stats.push(t2 - t1)
+            look.push(t3 - t2)
+            all.push(t3 - t0)
+            visible += n.docs / count
+        }
+        say("groups=$groups visible=$visible | total p50=${pct(mut all, 50)} p95=${pct(mut all, 95)} p99=${pct(mut all, 99)} max=${pct(mut all, 100)} ms | lookup p50=${pct(mut find, 50)} p99=${pct(mut find, 99)} | counts p50=${pct(mut stats, 50)} p99=${pct(mut stats, 99)} | search p50=${pct(mut look, 50)} p99=${pct(mut look, 99)}\n")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    let a = std.os.args()
+    try {
+        match a.get_cloned(0) ?? "" {
+            "build" => build(a)?,
+            "run" => provide { norma.core.Timer.Sim(1), std.tasks.PoolTasks } { run(a)? },
+            _ => { say("unknown command\n"); return 2 },
+        }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => { say("can't use $path\n"); 1 },
+        _ => { say("bad argument or part\n"); 1 },
+    }
+}

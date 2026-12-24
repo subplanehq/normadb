@@ -1,0 +1,56 @@
+/// Search over learned sparse vectors. It uses the search of the text parts, with other weights.
+namespace norma.text
+
+/// A query's dimensions, each once.
+pub struct SparsePlan { pub space: str, priv dims: Vec<(u32, f64)>, pub unit: f64 }
+
+/// Dimensions without a positive weight are left out.
+pub fn SparsePlan.of(q: norma.core.SparseVector) -> SparsePlan {
+    let p = SparsePlan { space: q.space.clone(), dims: [], unit: 1.0 }
+    let most: Vec<f64> = []
+    for i in 0..std.num.min(q.indices.len(), q.weights.len()) {
+        let w = q.weights[i].to_f64()
+        if !(w > 0.0) || w > 1000000000000.0 || (i > 0 && q.indices[i] <= q.indices[i - 1]) { continue }
+        p.dims.push((q.indices[i], w))
+        most.push(w * code_weight(255))
+    }
+    p.unit = score_unit(most)
+    p
+}
+
+pub fn SparsePlan.wanted(p: SparsePlan, part: TextPart) -> Wanted from { part } {
+    let out = Wanted { terms: [], weights: [], groups: [], phrases: [], spots: [] }
+    for d in p.dims {
+        if part.find(dimension_name(d.0)) is .Some(i) {
+            out.terms.push(part.term_at(i))
+            out.weights.push(Weights.sparse(d.1 * p.unit))
+        }
+    }
+    out
+}
+
+/// Scores the tail's rows, with the same rounded weights as in a part.
+pub fn SparsePlan.search_tail(p: SparsePlan, rows: [norma.core.Row], scope: norma.core.Scope, deadline: norma.core.Deadline, mut top: Top)
+    needs { norma.core.Timer } fails { norma.core.IndexError }
+{
+    let weights: Vec<Weights> = []
+    let some: Vec<bool> = Vec.filled(4096, false)
+    for d in p.dims { weights.push(Weights.sparse(d.1 * p.unit)); some[(d.0 & 4095).to_u64()] = true }
+    for k in 0..rows.len {
+        if k % 256 == 0 { deadline.check()? }
+        let .Some(r) = rows[k].record else { continue }
+        let .Some(v) = sparse_of(r, p.space) else { continue }
+        let .Some(seen) = scope.fresh(rows[k].rec) else { continue }
+        let score: u32 = 0
+        let at: u64 = 0
+        for i in 0..std.num.min(v.indices.len(), v.weights.len()) {
+            let x = v.indices[i]
+            if !some[(x & 4095).to_u64()] || (i > 0 && x <= v.indices[i - 1]) { continue }
+            while at < p.dims.len() && p.dims[at].0 < x { at += 1 }
+            if at == p.dims.len() { break }
+            let code = weight_code(v.weights[i])
+            if p.dims[at].0 == x && code > 0 { score += weights[at].of(code.to_u16()) }
+        }
+        if score > 0 { top.offer(Found { score, rec: seen }) }
+    }
+}
