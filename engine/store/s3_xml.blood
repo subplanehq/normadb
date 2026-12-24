@@ -1,14 +1,11 @@
-/// The few XML replies of S3 that the client reads.
 namespace norma.store
 
-/// An element as it closes: the local names from the root down, and its text if it has no children.
 @derive(Eq, Show)
 priv struct Closed {
     priv path: str,
     priv text: str,
 }
 
-/// Every element of `body` in the order they close, or `None` if it isn't well-formed XML.
 priv fn read_xml(body: [u8]) -> Option<Vec<Closed>> {
     try { Option.Some(scan_xml(body)?) } catch { _ => Option.None }
 }
@@ -17,7 +14,6 @@ priv struct Unbalanced {}
 
 priv fn scan_xml(body: [u8]) -> Vec<Closed> fails { xml.Error, Unbalanced } {
     let out: Vec<Closed> = []
-    // The path of each open element. The text belongs to the innermost one.
     let open: Vec<str> = []
     let text: str = ""
     let s: xml.Scanner = xml.Scanner.new()
@@ -52,14 +48,12 @@ priv fn text_at(xs: Vec<Closed>, path: str) -> Option<str> {
     .None
 }
 
-/// The code in an S3 error reply, or empty.
 priv fn error_code(body: [u8]) -> str {
     let .Some(xs) = read_xml(body) else { return "" }
     text_at(xs, "Error/Code") ?? ""
 }
 
-/// Reads `ListObjectsV2`. The page must be in order, after `after` and under `prefix`, because
-/// clean-up and purges decide from it that an object doesn't exist.
+/// Refuses a page out of order, because clean-up and purges decide from it that an object doesn't exist.
 priv fn read_listing(body: [u8], prefix: str, after: str) -> Option<norma.core.Listing> {
     let xs: Vec<Closed> = read_xml(body)?
     let items: Vec<norma.core.Item> = []
@@ -84,7 +78,6 @@ priv fn read_listing(body: [u8], prefix: str, after: str) -> Option<norma.core.L
             _ => (),
         }
     }
-    // Without `IsTruncated` this isn't a listing, and an empty page can't have a next one.
     let .Some(truncated) = more else { return .None }
     if truncated && items.len() == 0 { return .None }
     .Some(norma.core.Listing { items, next: if truncated { .Some(last) } else { .None } })

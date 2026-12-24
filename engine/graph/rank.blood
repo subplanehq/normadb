@@ -1,5 +1,5 @@
-/// Personalized PageRank over a bounded neighbourhood. It collects the neighbourhood first and then
-/// iterates here, because an iteration over shards would cost a round trip each.
+/// Collects the neighbourhood first and iterates here, because an iteration over shards would cost a round trip
+/// each.
 namespace norma.graph
 
 pub struct PageRank {
@@ -7,17 +7,14 @@ pub struct PageRank {
     pub steps: Vec<Weighted>
     pub reach: Reach = reach_of(2)
     pub rounds: Rounds = rounds_of(4)
-    /// Share of the mass that goes back to the starting nodes in every round.
     pub restart: f64 = 0.3
     pub per_node: PerStep = per_step_of(20)
     pub keep: Keep = keep_of(100)
     pub budget: Budget = budget_of(100_000)
-    /// Only relations that hold at this time, in microseconds since 1970.
     pub at: Option<i64> = .None
 }
 
 pub struct Ranked {
-    /// Best first, then by record number. The masses add up to 1.
     pub ranked: Vec<Seed>
     pub read: u64
     pub incomplete: bool
@@ -25,10 +22,8 @@ pub struct Ranked {
 
 priv struct Arc { to: u64, share: f64 }
 
-/// A ranking between two round trips, driven like [[Walk]] and [[Expansion]]. The rounds run in `finish`.
 pub struct Ranking {
     steps: Vec<Weighted>
-    /// Where the next hop starts, best first.
     front: Vec<Seed>
     hops_left: u64
     rounds: u64
@@ -36,14 +31,11 @@ pub struct Ranking {
     per_node: u64
     keep: u64
     budget: u64
-    /// Visible relations that may still be read.
     left: u64
     at: Option<i64>
     place: Map<norma.core.RecNo, u64>
     nodes: Vec<norma.core.RecNo>
-    /// Outgoing arcs of `nodes[i]`. Nodes at the edge of the neighbourhood have none.
     arcs: Vec<Vec<Arc>>
-    /// Mass of the starting nodes that the caller may see, and 0 for the others.
     start: Vec<f64>
     incomplete: bool
 }
@@ -57,13 +49,11 @@ pub fn Ranking.new(ask: PageRank) -> Ranking fails { BadWeight } {
     }
 }
 
-/// The next round trip, or `None` when the neighbourhood is complete.
 pub fn Ranking.ask(r: Ranking) -> Option<norma.core.HopAsk> {
     if r.hops_left == 0 || r.left == 0 || r.front.is_empty() || r.steps.is_empty() { return .None }
     .Some(norma.core.HopAsk { nodes: [s.node for s in r.front], steps: [s.step for s in r.steps], per_node: r.per_node, budget: r.left, at: r.at })
 }
 
-/// Position of a node in `nodes`, where it is added if it is new.
 priv fn Ranking.add(mut r: Ranking, node: norma.core.RecNo, start: f64) -> u64 {
     if r.place.get_cloned(node) is .Some(i) { return i }
     let i = r.nodes.len()
@@ -78,7 +68,7 @@ pub fn Ranking.absorb(mut r: Ranking, ask: norma.core.HopAsk, replies: Vec<norma
     let hop = merge(ask, replies)?
     let front = r.front.clone()
     if r.nodes.is_empty() { for i in 0..front.len() { if hop.seen[i] { let _ = r.add(front[i].node, front[i].mass) } } }
-    // All visible relations count here, also those past the limit, so a hub passes little to each.
+    // Relations past the limit count too, so a hub passes little to each.
     let total: Vec<f64> = Vec.filled(front.len(), 0.0)
     for s in hop.slots { total[s.at] += r.steps[s.step].weight * s.degree.to_f64() }
     let known = r.nodes.len()

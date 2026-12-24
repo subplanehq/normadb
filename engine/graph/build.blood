@@ -1,5 +1,3 @@
-/// Builds, merges and lists relation parts for the background worker. `engine/app` puts these behind
-/// `norma.core.PartBuilder` for the kinds `RelationsOut` and `RelationsIn`.
 namespace norma.graph
 
 priv fn direction(kind: norma.core.PartKind) -> bool fails { norma.core.BuildError } {
@@ -20,7 +18,6 @@ priv fn part_of(kind: norma.core.PartKind, shard: norma.core.ShardNo, move entri
     [norma.core.BuiltPart { kind, shard, bytes, directory, rows, first, last, cluster: .None, space: "" }]
 }
 
-/// Rows must already be those of this shard: see `norma.core.PartBuilder.build`.
 pub fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } { build_paged(kind, shard, rows, PageLen(PAGE_LEN))? }
 
 fn build_paged(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], per_page: PageLen) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
@@ -30,7 +27,6 @@ fn build_paged(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norm
     part_of(kind, shard, move entries, per_page)
 }
 
-/// The live entries of a part.
 priv fn live(kind: norma.core.PartKind, input: norma.core.PartInput) -> Vec<Entry> fails { norma.core.BuildError } {
     let _ = direction(kind)?
     if input.part.kind != kind { fail .WrongKind }
@@ -49,7 +45,6 @@ fn merge_paged(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [no
     part_of(kind, shard, move entries, per_page)
 }
 
-/// Live relations of a part, each with the node it leads to, whose block decides the shard.
 pub fn filed(kind: norma.core.PartKind, input: norma.core.PartInput) -> Vec<norma.core.Filed> fails { norma.core.BuildError } {
     let entries = live(kind, input)?
     [norma.core.Filed { rec: e.edge.relation, under: e.edge.node.n } for e in entries]

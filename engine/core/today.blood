@@ -1,9 +1,7 @@
 namespace norma.core
 
-/// The access lists that a record of an older snapshot needs today, beyond the one that the snapshot has. The same
-/// for every caller, so it can be kept until one of the branches it was made from changes.
-/// It is made for one shard's records, one branch at a time: first the snapshot's own branch, then its parent if
-/// that branch was dropped or has `old_start`, and so on.
+/// What a record of an older snapshot needs today, beyond the list that the snapshot has. First the snapshot's own
+/// branch has a say, then its parent if that branch was dropped or has `old_start`, and so on.
 pub struct Today {
     priv asked: RecordSet
     priv lists: Map<RecNo, Vec<AclNo>>
@@ -23,9 +21,8 @@ pub fn Today.of(snapshot: Acls, now: Acls, gone: LastAcls, branches: u64) -> Tod
     t
 }
 
-/// The blocks that `now` must cover for the next branch: those of the snapshot's records, by the numbers that the
-/// branch knows them by, and those of later records with the same public ID. Without one of them a record could look
-/// like one that the branch never had. For the snapshot's own branch, `t` is `.None`.
+/// Covers the snapshot's records and later ones with the same public ID. Without one of these blocks, a record
+/// could look like one that the branch never had.
 pub fn blocks_for(t: Option<view Today>, snapshot: Acls, gone: LastAcls, twins: [(RecNo, RecNo)]) -> Vec<u32> {
     let all: Set<u32> = Set.new()
     for b in snapshot.folded.blocks() { let _ = all.insert(b) }

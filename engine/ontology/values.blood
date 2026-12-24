@@ -1,8 +1,5 @@
-/// Property values. A client's JSON doesn't say whether a string is a date, so the ontology
-/// converts each value to the type that its property declares.
 namespace norma.ontology
 
-/// What the property takes, for a person to read.
 priv fn expected(v: ValueType, many: bool) -> str {
     let one: str = match v {
         .Text | .String => "a string",
@@ -20,7 +17,6 @@ priv fn as_day(s: str) -> Option<i32> {
     try { .Some(std.time.days_from_civil(std.time.parse_date(s)?).to_i32()) } catch { Malformed { .. } => .None }
 }
 
-/// Microseconds since 1970, rounded down. Times run from 1677 to 2262.
 priv fn as_time(s: str) -> Option<i64> {
     let t = try { std.time.parse_rfc3339(s)? } catch { Malformed { .. } => return .None }
     .Some(std.i64.div_floor(t.ns, 1000))
@@ -30,7 +26,6 @@ priv fn as_int(s: str) -> Option<i64> { (try std.num.parse_i64(s)).ok() }
 
 priv fn is_known(s: str, values: Vec<str>) -> bool { values.contains(s) }
 
-/// One value of a property. For a property that holds a list, this is one item.
 pub fn PropertyInfo.convert_one(p: PropertyInfo, v: norma.core.Value) -> Option<norma.core.Value> {
     match p.value {
         .Text | .String => if v is .Text(_) { .Some(v.clone()) } else { .None },
@@ -38,7 +33,6 @@ pub fn PropertyInfo.convert_one(p: PropertyInfo, v: norma.core.Value) -> Option<
         .Bool => if v is .Bool(_) { .Some(v.clone()) } else { .None },
         .Int => match v {
             .Int(_) => .Some(v.clone()),
-            // Numbers over 2^53 travel as strings.
             .Text(s) => match as_int(s) { .Some(n) => .Some(.Int(n)), .None => .None },
             _ => .None,
         },
@@ -60,7 +54,6 @@ pub fn PropertyInfo.convert_one(p: PropertyInfo, v: norma.core.Value) -> Option<
     }
 }
 
-/// The items of a list value, one by one. `None` if it isn't a list.
 priv fn items(v: norma.core.Value) -> Option<Vec<norma.core.Value>> {
     let out: Vec<norma.core.Value> = []
     match v {
@@ -75,8 +68,6 @@ priv fn items(v: norma.core.Value) -> Option<Vec<norma.core.Value>> {
     .Some(out)
 }
 
-/// The value as this property stores it, or `None` if it doesn't fit. Converting twice changes
-/// nothing more.
 pub fn PropertyInfo.convert(p: PropertyInfo, v: norma.core.Value) -> Option<norma.core.Value> {
     if !p.many { return p.convert_one(v) }
     let .Some(list) = items(v) else { return .None }
@@ -108,7 +99,6 @@ pub fn PropertyInfo.convert(p: PropertyInfo, v: norma.core.Value) -> Option<norm
     })
 }
 
-/// A filter value for a property, by name.
 pub fn Ontology.convert(o: Ontology, property: str, v: norma.core.Value) -> norma.core.Converted {
     let .Some(id) = o.property_id(property) else { return .UnknownProperty }
     let .Some(p) = o.property(id) else { return .UnknownProperty }

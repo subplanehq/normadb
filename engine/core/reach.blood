@@ -1,8 +1,5 @@
-/// Everything a root reaches, read from stored bytes alone. Clean-up decides with it, and tests check
-/// invariants 4 to 7 with it.
 namespace norma.core
 
-/// A reachable object, and what refers to it.
 @derive(Eq, Show)
 pub struct Reached {
     pub object: ObjectRef
@@ -14,7 +11,6 @@ priv struct Walk {
     out: Vec<Reached>
 }
 
-/// Whether the object is new to the walk.
 priv fn visit(mut w: Walk, r: ObjectRef, why: str) -> bool {
     if !w.seen.insert(r.id) { return false }
     w.out.push(Reached { object: r, why: why.clone() })
@@ -67,7 +63,6 @@ priv fn walk_root(ns: str, root: Root, mut w: Walk) needs { ObjectStore } fails 
     }
 }
 
-/// Every object that the root reaches, its kept backups included, each once.
 pub fn Root.reach(root: Root, ns: str) -> Vec<Reached> needs { ObjectStore } fails { StoreError, Damaged } {
     let w = Walk { seen: Set.new(), out: [] }
     walk_root(ns, root, mut w)?

@@ -1,20 +1,11 @@
-/// Graph steps: expansion, chains and PageRank over typed relations (docs/architecture.md, sections 3 and
-/// 10). The query engine calls `expand`, `follow` and `page_rank`, and gives them the shards.
 namespace norma.graph
 
-/// How sure we are of a relation, from 0 to 1. NaN fails the rule too.
 pub type Score = f32 where self >= 0.0 && self <= 1.0
-/// Relations followed per node, type and direction.
 pub type PerStep = u64 where self >= 1 && self <= 1000
-/// Intermediate nodes kept between two hops.
 pub type Keep = u64 where self >= 1 && self <= 1000
-/// Visible relations one query may read.
 pub type Budget = u64 where self >= 1 && self <= 1_000_000
-/// Steps a chain may take.
 pub type Depth = u64 where self >= 1 && self <= 10
-/// PageRank iterations.
 pub type Rounds = u64 where self >= 1 && self <= 20
-/// Hops from the starting nodes that PageRank collects before it iterates.
 pub type Reach = u64 where self >= 1 && self <= 3
 
 // Blood 0.0.19 can't build a refined field default in place, only through a function.
@@ -25,8 +16,6 @@ priv fn depth_of(n: u64) -> Depth { Depth(n) }
 priv fn rounds_of(n: u64) -> Rounds { Rounds(n) }
 priv fn reach_of(n: u64) -> Reach { Reach(n) }
 
-/// The shards of one pinned snapshot. The query engine implements it: it sends the question to every
-/// shard once, through `norma.core.GraphIndex`, and fails if any of them can't answer.
 pub service Shards {
     fn hop(ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> fails { norma.core.IndexError }
 }

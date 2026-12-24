@@ -1,5 +1,3 @@
-/// `blood bench -k bench_hop`. One shard with 1M relations, asked through the real permission check, with everything
-/// visible. Blocks come from memory and are copied, so this is the cost of reading, checking and merging only.
 namespace norma.graph
 
 priv const RELATIONS: u64 = 1_000_000
@@ -13,7 +11,6 @@ priv layer norma.core.Blocks.Bytes(objects: Vec<Vec<u8>>): norma.core.Blocks {
 
 @overflow(wrap) priv fn scramble(a: u64) -> u64 { let x = a * 0x9E3779B97F4A7C15; x = (x ^ (x >> 29)) * 0xBF58476D1CE4E5B9; x ^ (x >> 32) }
 
-/// Node 0 has 80,000 relations of type 0. The others share the rest evenly.
 priv fn entries(reverse: bool) -> Vec<Entry> {
     let out: Vec<Entry> = []
     for i in 0..RELATIONS {
@@ -61,7 +58,5 @@ priv fn hops(mut b: std.perf.Bencher, nodes: Vec<norma.core.RecNo>) -> u64 {
     sum
 }
 
-/// 100 ordinary nodes: a second hop with the default number of intermediates.
 pub fn bench_hop_100_nodes(mut b: std.perf.Bencher) -> u64 { hops(mut b, [norma.core.RecNo.of(1 + scramble(i) % 200_000) for i in 0u64..100]) }
-/// One node with 80,000 relations.
 pub fn bench_hop_hub(mut b: std.perf.Bencher) -> u64 { hops(mut b, [norma.core.RecNo.of(0)]) }

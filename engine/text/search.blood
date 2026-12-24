@@ -9,35 +9,27 @@
 /// split into ranges of records that run on several cores and share the k-th score.
 namespace norma.text
 
-/// Records per window.
 priv const SHIFT: u64 = 11
 priv const WINDOW: u64 = 2048
-/// Windows searched first, best bound first, so that the k-th score rises early.
 priv const FIRST: u64 = 32
 
-/// When a search is split over cores. Splitting costs time too.
 @derive(Copy)
 pub struct Split {
-    /// The fewest postings that are worth it.
     pub postings: u64 = 100000
-    /// The fewest windows in a range.
     pub windows: u64 = 32
 }
 
-/// A result.
 @derive(Copy, Eq, Show)
 pub struct Found { pub score: u32, pub rec: norma.core.Seen }
 
 @inline priv fn better(a: Found, b: Found) -> bool { a.score > b.score || (a.score == b.score && a.rec < b.rec) }
 
-/// The best `k` so far, over any number of parts. A heap with the worst one at the root.
 pub struct Top { priv heap: Vec<Found>, priv k: u64 }
 
 pub fn Top.new(k: u64) -> Top requires k > 0 { Top { heap: [], k } }
 
 pub fn Top.len(t: Top) -> u64 { t.heap.len() }
 
-/// A record that scores less than this can't be a result.
 @inline pub fn Top.floor(t: Top) -> u32 { if t.heap.len() < t.k { 1 } else { t.heap[0].score } }
 
 pub fn Top.offer(mut t: Top, x: Found) {
@@ -65,21 +57,18 @@ pub fn Top.offer(mut t: Top, x: Found) {
     }
 }
 
-/// Best first. Ties go to the lower record number.
 pub fn Top.sorted(t: Top) -> Vec<Found> {
     let out = t.heap.clone()
     out.sort_by { a, b => if better(a, b) { .Less } else if better(b, a) { .Greater } else { .Equal } }
     out
 }
 
-/// Where one term's reading stands. A block stays unpacked while neighbouring windows need it.
 priv struct Cursor { at: u64, open: u64, block: Block, recs: [u32; 128] }
 
 priv fn Cursor.new() -> Cursor {
     Cursor { at: 0, open: std.u64.MAX, block: Block { base: 0, last: 0, at: 0, n: 0, form: .Bits, imps: 0 }, recs: [0; 128] }
 }
 
-/// Unpacks block `i` unless it is already open.
 @inline priv fn Cursor.load(mut c: Cursor, t: Term, i: u64) {
     if c.open == i { return }
     c.block = t.block(i)
@@ -87,7 +76,6 @@ priv fn Cursor.new() -> Cursor {
     c.open = i
 }
 
-/// The first position in the open block whose record is at least `rec`.
 @inline priv fn Cursor.position(c: Cursor, rec: u32) -> u64 {
     let lo: u64 = 0
     let hi = c.block.n
@@ -98,40 +86,32 @@ priv fn Cursor.new() -> Cursor {
     lo
 }
 
-/// What a query needs of one part.
 pub struct Wanted {
     pub terms: Vec<Term>
     pub weights: Vec<Weights>
     /// Each group needs one of its terms in a record. Empty for a query where any word will do.
     pub groups: Vec<Vec<u64>>
     pub phrases: Vec<Phrase>
-    /// Positions of each term, if there are phrases.
     pub spots: Vec<TermSpots>
     pub split: Split = Split {}
 }
 
-/// Terms that stand next to each other, in this order. One of the ways is enough.
 pub struct Phrase { pub ways: Vec<Vec<u64>> }
 
-/// Buffers that one range reuses for all its windows.
 priv struct Scratch {
     bounds: Vec<u32>, total: Vec<u32>, acc: Vec<u32>, bits: Vec<u64>, all: Vec<u64>,
     order: Vec<u64>, rest: Vec<u32>, recs: Vec<u32>, scores: Vec<u32>, cursors: Vec<Cursor>, blocks: Vec<BlockBounds>,
 }
 
-/// Bounds of the blocks from `from` on. Empty for a rare term, whose blocks are never skipped.
 priv struct BlockBounds { from: u64, most: Vec<u32> }
 
-/// The windows of one range, and the k-th score that all ranges have reached together.
 priv struct Range { from: u64, to: u64 }
 
-/// Fills `row[w]` with the most that the term can add in window `range.from + w`.
 priv fn window_bounds(t: Term, w: Weights, windows: u64, range: Range, mut row: [u32], mut out: BlockBounds) {
     let i = t.seek(0, range.from << SHIFT)
     out.from = i
     let end = range.to << SHIFT
     if t.df <= windows * 4 {
-        // Few postings per window: take each one's own weight. Blocks would cover many windows.
         let recs: [u32; 128] = [0; 128]
         let width = t.codec.width()
         while i < t.blocks() && t.first(i) < end {
@@ -184,7 +164,6 @@ priv fn add_term(t: Term, w: Weights, bounds: BlockBounds, mut c: Cursor, from: 
     }
 }
 
-/// Sets the bits of the term's records in the window. The cursor has the term's blocks in reach.
 priv fn mark_term(t: Term, mut c: Cursor, from: u64, mut bits: [u64]) {
     let to = from + WINDOW
     let i = c.at
@@ -198,8 +177,6 @@ priv fn mark_term(t: Term, mut c: Cursor, from: u64, mut bits: [u64]) {
     }
 }
 
-/// Adds a term's weights to the records in `recs`, which ascend. Looks each one up in the stored
-/// block, because few of its 128 postings are needed.
 @overflow(wrap)
 priv fn add_to(t: Term, w: Weights, from: u64, recs: [u32], mut scores: [u32]) {
     let i = from
@@ -207,7 +184,6 @@ priv fn add_to(t: Term, w: Weights, from: u64, recs: [u32], mut scores: [u32]) {
     let width = t.codec.width()
     let open = std.u64.MAX
     let b = Block { base: 0, last: 0, at: 0, n: 0, form: .Far, imps: 0 }
-    // For a bitmap: the word reached, and how many postings come before it.
     let word: u64 = 0
     let before: u64 = 0
     for k in 0..recs.len {
@@ -254,9 +230,6 @@ priv fn add_to(t: Term, w: Weights, from: u64, recs: [u32], mut scores: [u32]) {
     }
 }
 
-/// Searches one part, and gives what can still be among the best `k` after the results in `so_far`.
-/// `masked` are records of the part that the snapshot hides. Only records that `scope` allows can
-/// change anything.
 pub fn search(p: TextPart, q: Wanted, scope: norma.core.Scope, masked: norma.core.RecordSet, deadline: norma.core.Deadline, so_far: Top) -> Vec<Found>
     needs { norma.core.Timer, std.tasks.Tasks } fails { norma.core.IndexError }
     requires q.terms.len() == q.weights.len()
@@ -266,7 +239,6 @@ pub fn search(p: TextPart, q: Wanted, scope: norma.core.Scope, masked: norma.cor
     let postings: u64 = 0
     for t in q.terms { postings += t.df }
     let width = if postings >= q.split.postings { std.tasks.Tasks.width() } else { 1 }
-    // More ranges than cores, because they don't take the same time.
     let n = if width < 2 { 1 } else { std.num.clamp(windows / q.split.windows, 1, width * 3) }
     let floor: std.sync.Atomic<u32> = std.sync.Atomic.new(so_far.floor())
     let k = so_far.k
@@ -311,7 +283,6 @@ priv fn search_range(p: TextPart, q: Wanted, scope: norma.core.Scope, masked: no
         let total = s.total.slice_mut(0, windows)
         for j in 0..windows { total[j] += row[j] }
     }
-    // A window without any term of a group has no results.
     for g in q.groups {
         for w in 0..windows {
             let some = false
@@ -319,7 +290,6 @@ priv fn search_range(p: TextPart, q: Wanted, scope: norma.core.Scope, masked: no
             if !some { s.total[w] = 0 }
         }
     }
-    // Start with the windows that promise most.
     let first: Vec<(u32, u32)> = []
     for w in 0..windows {
         let x = s.total[w]
@@ -347,7 +317,6 @@ priv fn search_range(p: TextPart, q: Wanted, scope: norma.core.Scope, masked: no
     top.sorted()
 }
 
-/// The k-th score so far, over all ranges. It is at least 1.
 @inline priv fn agreed(t: Top, shared: std.sync.Atomic<u32>) -> u32 { std.num.max(t.floor(), shared.load(.Relaxed)) }
 
 @overflow(wrap)
@@ -356,7 +325,6 @@ priv fn Look.window(l: Look, range: Range, w: u64, shared: std.sync.Atomic<u32>,
     let q = l.q
     let windows = range.to - range.from
     let from = (range.from + w) << SHIFT
-    // Terms with postings here, by rising bound. `rest[i]` is what the first `i` can add together.
     s.order.clear()
     for i in 0..q.terms.len() {
         let b = s.bounds[i * windows + w]
@@ -373,7 +341,6 @@ priv fn Look.window(l: Look, range: Range, w: u64, shared: std.sync.Atomic<u32>,
     }
     let floor = agreed(top, shared)
     let split: u64 = 0
-    // Records need more than a score if some terms are required, so then all terms are read.
     if q.groups.is_empty() { while split < s.order.len() && s.rest[split + 1] < floor { split += 1 } }
     if split == s.order.len() { return }
 
@@ -394,7 +361,6 @@ priv fn Look.window(l: Look, range: Range, w: u64, shared: std.sync.Atomic<u32>,
         }
         for i in 0..WINDOW { if (s.all[i / 64] >> (i & 63)) & 1 == 0 { acc[i] = 0 } }
     }
-    // Records that can still be results, and that have a permitted list as the part knows it.
     let recs = s.recs.slice_mut(0, WINDOW)
     let scores = s.scores.slice_mut(0, WINDOW)
     let least = std.simd.u32x8.splat(std.num.max(floor - std.num.min(s.rest[split], floor), 1) - 1)
@@ -422,7 +388,6 @@ priv fn Look.window(l: Look, range: Range, w: u64, shared: std.sync.Atomic<u32>,
         }
         n = kept
     }
-    // The other terms, best first. Records that can't reach the floor any more drop out.
     while split > 0 && n > 0 {
         split -= 1
         let t = s.order[split]
@@ -444,7 +409,6 @@ priv fn Look.window(l: Look, range: Range, w: u64, shared: std.sync.Atomic<u32>,
         let .Some(seen) = l.scope.folded(rec) else { continue }
         if l.masked.contains(rec) || !has_phrases(q, recs[k].to_u64()) { continue }
         top.offer(Found { score: scores[k], rec: seen })
-        // Only a k-th score is a floor for the other ranges.
         let mine = top.floor()
         let known = shared.load(.Relaxed)
         while known < mine {
@@ -455,7 +419,6 @@ priv fn Look.window(l: Look, range: Range, w: u64, shared: std.sync.Atomic<u32>,
     }
 }
 
-/// Whether local record `r` has every phrase of the query.
 priv fn has_phrases(q: Wanted, r: u64) -> bool {
     for x in q.phrases {
         let found = false
@@ -466,7 +429,6 @@ priv fn has_phrases(q: Wanted, r: u64) -> bool {
 }
 
 priv fn stands_in(q: Wanted, way: Vec<u64>, r: u64) -> bool {
-    // Where the phrase can start, after the words seen so far.
     let starts: Vec<u32> = []
     let at: Vec<u32> = []
     for i in 0..way.len() {
@@ -483,7 +445,6 @@ priv fn stands_in(q: Wanted, way: Vec<u64>, r: u64) -> bool {
     !starts.is_empty()
 }
 
-/// The positions of the term in local record `r`. None if the record doesn't have it.
 priv fn Term.positions(t: Term, spots: TermSpots, r: u64, mut out: Vec<u32>) {
     let i = t.seek(0, r)
     if i == t.blocks() || t.first(i) > r { return }

@@ -10,8 +10,6 @@ from normadb.extract import Extractor
 from normadb.models import OpenAICompatible, Prompt
 from normadb.review import Review
 
-# -- embedding ---------------------------------------------------------------
-
 
 def lengths(texts):
     return [[float(len(t)), 1.0] for t in texts]
@@ -58,8 +56,6 @@ def test_wrong_number_of_vectors():
     with pytest.raises(ModelError, match="asked for 2 vectors, got 1"):
         list(e.add([passage("P", "1", text="a"), passage("P", "2", text="b")]))
 
-
-# -- the model server --------------------------------------------------------
 
 
 @pytest.fixture
@@ -115,8 +111,6 @@ def test_openai_compatible(model_server):
         model.embed(["a"])
     assert handler.answers == []
 
-
-# -- extraction --------------------------------------------------------------
 
 TEXT = "Ann Li works at ACME  Corp. Bo joined Beta."
 
@@ -276,8 +270,6 @@ def test_prompt_lists_only_the_ontology_and_quotes_the_passage(ns):
     with pytest.raises(ValueError, match="no entity type Alien"):
         Extractor(ns, model, branch="facts", entity_types=["Alien"]).run([])
 
-
-# -- review ------------------------------------------------------------------
 
 
 @pytest.fixture

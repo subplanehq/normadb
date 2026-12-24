@@ -1,77 +1,46 @@
-/// How the other areas change the root. They describe a change as data, and the writer checks it
-/// against the newest root, adds it to a commit and settles the outcome. Only the writer sends roots.
 namespace norma.core
 
-/// One change to a root. Each names what it expects to find, so a plan made from an older root is
-/// refused and never lands half.
+/// Each edit names what it expects to find, so a plan made from an older root is refused and never lands half.
 @derive(Eq, Show)
 pub enum Edit {
-    /// Adds a branch. `no` must be `counters.next_branch` and `name` unused. The commit sets `head`
-    /// and `content`. Without `old_start`, it must start from the parent's newest manifest, with no tail left.
     AddBranch(Branch),
-    /// If a retained snapshot depends on the branch, its tail must be folded, and its last row moves to
-    /// `dropped`.
     DropBranch(BranchNo),
-    /// Notes a finished merge on the child's row.
     MarkMerge { branch: BranchNo, base: Option<ObjectRef>, up: Seq, down: Seq },
-    /// Swaps a branch's manifest. `new_content` is for a change to its records or ontology.
     SetManifest { branch: BranchNo, was: Option<ObjectRef>, now: ObjectRef, new_content: bool },
-    /// Swaps a manifest wherever it is a branch's, a merge base or a retained snapshot's. A purge
-    /// rewrites all of them. `now` must hold the same snapshot without the purged records.
     SwapSnapshot { was: ObjectRef, now: ObjectRef },
-    /// The branch's records changed without new rows: a purge took some. Old approvals end.
     NewContent(BranchNo),
-    /// Rows for a branch that nobody sent as a write, such as the result of a merge. `was` is the
-    /// content version that the rows were computed from.
     AddRows { branch: BranchNo, was: ContentVersion, rows: u32, data: TailData },
-    /// Swaps an unfolded batch for one without purged rows, or drops it.
     SwapBatch { branch: BranchNo, seq: Seq, was: ObjectRef, rows: u32, now: Option<ObjectRef> },
     AddRetained(Retained),
     DropRetained { name: str, seq: Seq },
     SetAcls { was: AclVersion, table: ObjectRef, next_acl: u32 },
     SetRestricted { was: Vec<Restriction>, now: Vec<Restriction> },
     SetSettings(Settings),
-    /// Numbers that a new ontology used.
     SetSchemaCounters { next_type: u32, next_relation: u32, next_property: u32 },
-    /// Condemns objects. The commit numbers the list, so the wait starts again for all of them.
     Condemn(Paged<ObjectId>),
-    /// Leaves only `left` in a list, after the others are gone. `None` removes the list.
     ShrinkCondemned { seq: Seq, left: Option<Paged<ObjectId>> },
-    /// Starts a purge and strips its records from every inline batch in the same root write. The
-    /// commit sets `seq` and `cut`. `rows` are the records' numbers, whatever form `purge.records` has.
     StartPurge { purge: Purge, rows: Vec<RecNo> },
-    /// Replaces the purge with the same `no`.
     SetPurge(Purge),
     DropPurge(Id128),
     CloseLog(OpenLog),
     SwapBackup { was: ObjectRef, now: Option<Backup> },
 }
 
-/// The root isn't what the change expected. Nothing was changed. Plan again from a newer root.
 @derive(Eq, Show)
 pub struct Stale { pub why: str }
 
-/// Edits that land together in one root write, or not at all.
 @derive(Eq, Show)
 pub struct Change {
     pub edits: Vec<Edit>
-    /// Everything that `WriterUploads.put` stored for this change. The writer lets go of it once the change
-    /// has landed or is refused.
     pub uploads: Vec<ObjectRef>
 }
 
-/// Records to put and delete on one branch, as a merge asks for it. The writer turns them into rows
-/// as it does for a write: rules, record numbers, access lists and restrictions.
-///
-/// **Deletes don't cascade.** If a deleted node keeps a relation, that is a rule violation. The
-/// relation may be new on this branch, and nobody would notice that it went.
+/// Deletes don't cascade. If a deleted node keeps a relation, that is a rule violation: the relation may be new on
+/// this branch, and nobody would notice that it went.
 @derive(Eq, Show)
 pub struct Rewrite {
     pub branch: BranchNo
-    /// The content version that the rows were computed from.
     pub was: ContentVersion
-    /// A new schema file for the branch, if it changes. The writer deploys it as `SetOntology` does,
-    /// with the same checks of existing records, and checks `puts` against it.
     pub schema: Option<str>
     pub puts: Vec<Record>
     pub deletes: Vec<PublicId>
@@ -80,44 +49,24 @@ pub struct Rewrite {
 @derive(Eq, Show)
 pub enum Plan {
     Ready(Change),
-    /// Rows first, and then the change, in the same root write. They may fill several batches.
     Rows { rows: Rewrite, change: Change },
-    /// The branch's tail must be folded first, because a branch or snapshot row can't refer to it.
-    /// The writer does that and asks for the plan again.
     FoldFirst(BranchNo),
 }
 
-/// Turns commands into changes. Each area offers a function for its own commands, and `norma.app`
-/// puts them behind one layer.
-///
-/// The writer first commits every accepted write, `fast` ones included, and then holds new ones back
-/// until the change has landed. So `root` is the newest, and its rows are all in place: `branches`,
-/// `dropped`, `retained` and `restricted` are `.Here`. The writer remembers the request ID.
 pub shareable service Commands {
     fn plan(ns: str, root: Root, c: CommandRequest) -> Plan fails { Fault };
 }
 
-/// Clean-up work that wants to commit without a request: condemned lists, purge stages, expired
-/// snapshots. No call may block for long.
 pub shareable service Upkeep {
-    /// Every root that is known to be applied, with its rows in place, and the first after a claim.
     fn observe(ns: str, root: Root);
-    /// Asked when the writer builds a commit, and now and then when it is idle. The change travels with
-    /// other work. If it is refused, the next `observe` shows a root without it.
     fn ready(ns: str) -> Option<Change>;
-    /// This node no longer writes the namespace. Drop all plans.
     fn forget(ns: str);
 }
 
-/// Objects uploaded by this node's writer. The writer area implements it.
 pub shareable service WriterUploads {
-    /// Stores an object under a new name and returns once it is there.
     fn put(ns: str, bytes: [u8]) -> ObjectRef fails { Fault };
-    /// Gives up objects that no change will refer to.
     fn drop(ns: str, objects: [ObjectRef]);
-    /// Uploads that no applied root refers to yet, jobs included. Clean-up must not condemn them.
-    ///
-    /// The order matters to a scan: list the bucket first, then ask this, then read the root. An object
-    /// that is listed, not pending and not reached will never be reached again.
+    /// A scan must list the bucket first, then ask this, then read the root. Only then will an object that is
+    /// listed, not pending and not reached never be reached again.
     fn pending(ns: str) -> Vec<ObjectId> fails { Fault };
 }

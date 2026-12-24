@@ -1,22 +1,17 @@
-/// A set of record numbers.
 namespace norma.core
 
 priv const WORDS: u64 = 1024
 
-/// Record numbers that a set or column can hold: 2^38, or 275 billion. Decoded numbers must be checked
-/// against the root's counter first, so a damaged one can't ask for more.
+/// Check decoded numbers against the root's counter first, so a damaged one can't ask for this much memory.
 pub const SET_RECORDS_MAX: u64 = 0x40_0000_0000
 
-/// Extends `v` with zeros.
 priv fn grow<T: std.Copy>(mut v: Vec<T>, len: u64, zero: T) {
     if len > v.len() { v.reserve(len - v.len()) }
     while v.len() < len { v.push(zero.clone()) }
 }
 
-/// A bitmap for each block that has a member. The empty set takes no memory.
 @derive(Default)
 pub struct RecordSet {
-    /// Block number to position in `words`, plus one. 0 means that the block is empty.
     priv index: Vec<u32>
     priv words: Vec<u64>
     priv count: u64
@@ -34,7 +29,6 @@ pub fn RecordSet.len(s: RecordSet) -> u64 { s.count }
 
 pub fn RecordSet.is_empty(s: RecordSet) -> bool { s.count == 0 }
 
-/// The 1,024 words of a block, or an empty slice if the set has nothing there.
 @inline
 pub fn RecordSet.block(s: RecordSet, block: u32) -> [u64] from { s } {
     let b = block.to_u64()
@@ -50,7 +44,6 @@ pub fn RecordSet.contains(s: RecordSet, r: RecNo) -> bool {
     w.len() == WORDS && (w[slot / 64] >> (slot % 64)) & 1 == 1
 }
 
-/// Whether the record is new to the set.
 pub fn RecordSet.insert(mut s: RecordSet, r: RecNo) -> bool requires r.n < SET_RECORDS_MAX {
     let b = r.block().to_u64()
     if b >= s.index.len() { grow(mut s.index, b + 1, 0) }
@@ -67,7 +60,6 @@ pub fn RecordSet.insert(mut s: RecordSet, r: RecNo) -> bool requires r.n < SET_R
     true
 }
 
-/// Adds the records of a block whose bits are set in `words`.
 pub fn RecordSet.add_block(mut s: RecordSet, block: u32, words: [u64]) requires words.len == WORDS && block.to_u64() < SET_RECORDS_MAX / BLOCK_LEN {
     let any: u64 = 0
     for w in words { any |= w }
@@ -85,7 +77,6 @@ pub fn RecordSet.add_block(mut s: RecordSet, block: u32, words: [u64]) requires 
     }
 }
 
-/// Whether the record was in the set.
 pub fn RecordSet.remove(mut s: RecordSet, r: RecNo) -> bool {
     if !s.contains(r) { return false }
     let slot = r.slot().to_u64()
@@ -95,7 +86,6 @@ pub fn RecordSet.remove(mut s: RecordSet, r: RecNo) -> bool {
     true
 }
 
-/// Members in rising order.
 pub fn RecordSet.to_vec(s: RecordSet) -> Vec<RecNo> {
     let out: Vec<RecNo> = Vec.with_capacity(s.count)
     for b in 0..s.index.len() {

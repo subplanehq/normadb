@@ -1,4 +1,3 @@
-/// One small case per rule of the permission check. The models and the leak test are in engine/permissions.
 namespace norma.core
 
 const STAFF: AclNo = AclNo { n: 1 }
@@ -6,7 +5,6 @@ const BOARD: AclNo = AclNo { n: 2 }
 
 fn no(n: u64) -> RecNo { RecNo.of(n) }
 fn id(n: u64) -> Digest { Digest { hi: n, lo: n } }
-/// Records 0, 1, ... with these lists.
 fn column(acls: [AclNo]) -> AclColumn {
     let c = AclColumn.new()
     for i in 0..acls.len() { c.set(no(i), acls[i]) }
@@ -26,7 +24,6 @@ test "the newest snapshot: folded rows, the tail, and nothing unknown" {
     let mine = staff()
     let s = Scope.head(.Some(mine), Acls.of(base, tail), hidden)
     assert shown(s, 70000) == [0, 5, 6]
-    // The tail rewrote record 5, so its folded row is out of date.
     assert s.folded(no(0)) is .Some(_) && s.folded(no(5)) is .None && s.folded(no(4)) is .None
     let only = RecordSet.of([no(6)])
     let few = s.with_only(only)
@@ -72,7 +69,6 @@ test "an old snapshot needs the old list and the current one" {
     let mine = staff()
     let gone = LastAcls.new()
     let lost = Today.of(Acls.of(old, tail), Acls.of(head, tail), gone, 1)
-    // Record 3 is deleted and nobody kept its last list, so it is hidden.
     assert shown(Scope.past(.Some(mine), Acls.of(old, tail), lost, hidden), 5) == [0]
     let kept = LastAcls.new()
     kept.deleted(no(3), STAFF, id(3))
@@ -113,7 +109,6 @@ test "a tail that deletes, updates and recreates leaves the last lists behind" {
 
 test "a dropped branch also asks its parent, by number and by public ID" {
     let branch = column([STAFF, STAFF, STAFF, STAFF])
-    // The parent moved 0 to the board, deleted 1 as a board record, knows 2's public ID as number 7, and never had 3.
     let main = column([BOARD, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, BOARD])
     let tail = TailAcls.new()
     let hidden = RecordSet.new()

@@ -1,20 +1,12 @@
-/// Turns a schema into the form that the engine reads: numbers for every name, the full set of
-/// ancestors and descendants per type, and the types that each relation accepts.
-///
-/// There is no reasoner. Everything here is worked out once, when the ontology is deployed.
 namespace norma.ontology
 
-/// A property that a type has, declared by itself or by an ancestor. Rules add up: if any
-/// declaring type requires the property, it is required.
 @derive(Eq, Show)
 pub struct Slot {
     pub property: norma.core.PropNo
     pub required: bool
-    /// The declaring types within which a value may appear once. Usually none or one.
     pub unique_in: Vec<norma.core.TypeNo>
 }
 
-/// A property. Its name means the same thing on every type and relation.
 @derive(Eq, Show)
 pub struct PropertyInfo {
     pub id: norma.core.PropNo
@@ -29,9 +21,7 @@ pub struct NodeInfo {
     pub name: str
     pub kind: NodeKind
     pub is_abstract: bool
-    /// This type and every type above it, in rising order.
     pub ancestors: Vec<norma.core.TypeNo>
-    /// This type and every type below it, in rising order.
     pub descendants: Vec<norma.core.TypeNo>
     pub slots: Vec<Slot>
 }
@@ -39,23 +29,18 @@ pub struct NodeInfo {
 pub struct RelationInfo {
     pub id: norma.core.RelationNo
     pub name: str
-    /// Empty if there is none.
     pub inverse: str
     pub symmetric: bool
     pub chain: bool
     pub weight: f64
-    /// Every type that may stand at the source, subtypes included.
     pub from_types: TypeSet
-    /// Every type that may stand at the destination, subtypes included.
     pub to_types: TypeSet
     pub outgoing: Count
     pub incoming: Count
     pub slots: Vec<Slot>
 }
 
-/// A compiled ontology. It never changes. A new version is a new value.
 pub struct Ontology {
-    /// The schema file as it was written, with its comments.
     pub source: str
     pub schema: Schema
     pub nodes: Vec<NodeInfo>
@@ -64,19 +49,16 @@ pub struct Ontology {
     priv type_at: Map<str, u64>
     priv relation_at: Map<str, u64>
     priv property_at: Map<str, u64>
-    /// Position plus one by number. Zero means that this version lacks the number.
     priv type_pos: Vec<u32>
     priv relation_pos: Vec<u32>
     priv property_pos: Vec<u32>
 }
 
-/// A name that the ontology doesn't have.
 @derive(Eq, Show)
 pub struct UnknownName {
     pub name: str
 }
 
-/// The most ancestor pairs one ontology may have. It bounds memory for very deep hierarchies.
 pub const MAX_CLOSURE: u64 = 4_000_000
 
 priv fn node_path(n: NodeType) -> str {
@@ -97,9 +79,6 @@ priv fn read_pos(table: Vec<u32>, n: u32) -> Option<u64> {
     if p == 0 { .None } else { .Some(p.to_u64() - 1) }
 }
 
-/// Compiles a schema. `known` holds the numbers of the version it replaces, and `next` the
-/// namespace's counters. New names take new numbers, and `next` moves on.
-///
 /// `next` changes only if the schema is valid.
 priv fn compile(move schema: Schema, known: Names, mut next: norma.core.Counters) -> Ontology fails { Invalid } {
     let issues: Vec<Issue> = []
@@ -110,7 +89,6 @@ priv fn compile(move schema: Schema, known: Names, mut next: norma.core.Counters
     }
     if issues.len() > 0 { fail Invalid { issues } }
 
-    // Numbers for the types.
     let type_at: Map<str, u64> = Map.new()
     let type_pos: Vec<u32> = []
     let ids: Vec<norma.core.TypeNo> = []
@@ -138,7 +116,6 @@ priv fn compile(move schema: Schema, known: Names, mut next: norma.core.Counters
     let ancestors = close_upwards(ids, parents, order, mut issues)
     if issues.len() > 0 { fail Invalid { issues } }
 
-    // Properties are shared by name, so the first declaration sets the meaning.
     let properties: Vec<PropertyInfo> = []
     let property_at: Map<str, u64> = Map.new()
     let property_pos: Vec<u32> = []
@@ -172,7 +149,6 @@ priv fn compile(move schema: Schema, known: Names, mut next: norma.core.Counters
             slots,
         })
     }
-    // Every ancestor pair read backwards. Going through types by rising number keeps each list sorted.
     let sorted: Vec<norma.core.TypeNo> = ids.clone()
     sorted.sort()
     for id in sorted {
@@ -216,7 +192,6 @@ priv fn compile(move schema: Schema, known: Names, mut next: norma.core.Counters
     Ontology { source: "", schema, nodes, relations, properties, type_at, relation_at, property_at, type_pos, relation_pos, property_pos }
 }
 
-/// Compiles a schema file.
 pub fn compile_source(source: str, known: Names, mut next: norma.core.Counters) -> Ontology fails { Invalid } {
     let o = try { compile(Schema.parse(source)?, known, mut next)? } catch {
         Invalid { issues } => { fail Invalid { issues: placed(issues, source) } }
@@ -225,8 +200,6 @@ pub fn compile_source(source: str, known: Names, mut next: norma.core.Counters) 
     o
 }
 
-/// The most type, relation or property numbers a namespace gives out. Sets of types have one bit
-/// per number, so this bounds their size.
 pub const MAX_NUMBER: u32 = 1_000_000
 
 priv fn resolve_parents(schema: Schema, type_at: Map<str, u64>, mut issues: Vec<Issue>) -> Vec<Vec<u64>> {
@@ -249,7 +222,6 @@ priv fn resolve_parents(schema: Schema, type_at: Map<str, u64>, mut issues: Vec<
     out
 }
 
-/// Every type after all of its parents. A type that never becomes free is on or below a loop.
 priv fn parents_first(schema: Schema, parents: Vec<Vec<u64>>, mut issues: Vec<Issue>) -> Vec<u64> {
     let waiting: Vec<u64> = []
     let children: Vec<Vec<u64>> = []
@@ -272,8 +244,6 @@ priv fn parents_first(schema: Schema, parents: Vec<Vec<u64>>, mut issues: Vec<Is
         }
     }
     if order.len() < parents.len() {
-        // Walk up through blocked parents until a type repeats. The walk can't end, because every
-        // blocked type has a blocked parent.
         let at: u64 = 0
         while waiting[at] == 0 { at += 1 }
         let seen: Vec<u64> = []
@@ -301,7 +271,6 @@ priv fn parents_first(schema: Schema, parents: Vec<Vec<u64>>, mut issues: Vec<Is
     order
 }
 
-/// The sorted ancestors of every type, itself included.
 priv fn close_upwards(ids: Vec<norma.core.TypeNo>, parents: Vec<Vec<u64>>, order: Vec<u64>, mut issues: Vec<Issue>) -> Vec<Vec<norma.core.TypeNo>> {
     let out: Vec<Vec<norma.core.TypeNo>> = []
     for _ in ids { out.push([]) }
@@ -360,7 +329,6 @@ priv fn add_properties(
     }
 }
 
-/// Adds what one declaring type says about its properties.
 priv fn merge_slots(list: Vec<Property>, owner: norma.core.TypeNo, properties: Vec<PropertyInfo>, property_at: Map<str, u64>, mut slots: Vec<Slot>) {
     for p in list {
         let .Some(at) = property_at.lookup(p.name) else { continue }
@@ -429,8 +397,6 @@ priv fn compile_relation(
     }
 }
 
-// Lookups. All take constant time, except those that build a set.
-
 pub fn Ontology.type_id(o: Ontology, name: str) -> Option<norma.core.TypeNo> {
     match o.type_at.lookup(name) {
         .Some(at) => .Some(o.nodes[at].id),
@@ -466,21 +432,17 @@ pub fn Ontology.property_id(o: Ontology, name: str) -> Option<norma.core.PropNo>
     }
 }
 
-/// The relation behind a name, and the way to read it. An inverse name gives the same stored
-/// relation in reverse.
 pub fn Ontology.step(o: Ontology, name: str) -> Option<norma.core.Step> {
     let .Some(at) = o.relation_at.lookup(name) else { return .None }
     .Some(norma.core.Step { relation: o.relations[at].id, reverse: o.relations[at].name != name })
 }
 
-/// The ways to follow a name. A symmetric relation is stored once and followed both ways.
 pub fn Ontology.steps(o: Ontology, name: str) -> Vec<norma.core.Step> {
     let .Some(s) = o.step(name) else { return [] }
     let .Some(r) = o.relation(s.relation) else { return [] }
     if r.symmetric { [s, norma.core.Step { relation: s.relation, reverse: true }] } else { [s] }
 }
 
-/// Whether `t` is `ancestor` or one of its subtypes.
 pub fn Ontology.is_a(o: Ontology, t: norma.core.TypeNo, ancestor: norma.core.TypeNo) -> bool {
     let .Some(n) = o.node(t) else { return false }
     let lo: u64 = 0
@@ -492,7 +454,6 @@ pub fn Ontology.is_a(o: Ontology, t: norma.core.TypeNo, ancestor: norma.core.Typ
     lo < n.ancestors.len() && n.ancestors[lo] == ancestor
 }
 
-/// The types that a search for `t` covers: itself and every subtype.
 pub fn Ontology.covers(o: Ontology, t: norma.core.TypeNo) -> TypeSet {
     match o.node(t) {
         .Some(n) => TypeSet.of(n.descendants),
@@ -500,7 +461,6 @@ pub fn Ontology.covers(o: Ontology, t: norma.core.TypeNo) -> TypeSet {
     }
 }
 
-/// The types that a search for any of these names covers.
 pub fn Ontology.covers_names(o: Ontology, names: [str]) -> TypeSet fails { UnknownName } {
     let out = TypeSet.new()
     for name in names {
@@ -510,7 +470,6 @@ pub fn Ontology.covers_names(o: Ontology, names: [str]) -> TypeSet fails { Unkno
     out
 }
 
-/// Every name with its number, to compile the next version with.
 pub fn Ontology.names(o: Ontology) -> Names {
     let out = Names {}
     for n in o.nodes { out.types.insert(n.name.clone(), n.id) }
