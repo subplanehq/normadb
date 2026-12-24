@@ -1,0 +1,351 @@
+/// Turns a write request into rows, checked against the newest accepted state of its branch. Either
+/// all of its operations go into the overlay, or none.
+namespace norma.writer
+
+/// A write that is accepted and waits for its commit.
+pub struct Accepted {
+    /// The last state of each record that the write touched.
+    pub rows: Vec<norma.core.Row>
+    /// Size of `rows` as they are stored.
+    pub bytes: u64
+    /// One per operation.
+    pub ids: Vec<norma.core.PublicId>
+    /// Record numbers from here on are free.
+    pub next_record: u64
+}
+
+/// The parts of the writer's state that a write is checked against.
+@derive(Copy)
+pub struct Ground {
+    pub folded: view Folded
+    pub purges: view Vec<Tomb>
+    pub acls: view norma.permissions.AclTable
+    pub settings: view norma.core.Settings
+    pub next_record: u64
+}
+
+/// The record that an operation is about.
+pub fn target_of(op: norma.core.Operation) -> norma.core.PublicId {
+    match op {
+        .Put(r) | .Create(r) => r.id.clone(),
+        .Patch { id, .. } | .Delete(id) | .Uncombine(id) => id.clone(),
+        .Combine { from_id, .. } => from_id.clone(),
+    }
+}
+
+/// Every record whose state decides whether the operation is allowed.
+priv fn mentions(op: norma.core.Operation) -> Vec<norma.core.PublicId> {
+    let out: Vec<norma.core.PublicId> = [target_of(op)]
+    if op is .Combine { into_id, .. } { out.push(into_id.clone()) }
+    if norma.core.RelationKey.of(out[0]) is .Some(k) {
+        out.push(k.source.clone())
+        out.push(k.destination.clone())
+    }
+    out
+}
+
+/// All records that the write names, each once.
+pub fn names_of(w: norma.core.Write) -> Vec<norma.core.PublicId> {
+    let seen: Set<norma.core.PublicId> = Set.new()
+    for op in w.operations { for id in mentions(op) { let _ = seen.insert(id.clone()) } }
+    seen.items()
+}
+
+priv struct Work {
+    rows: Vec<norma.core.Row>
+    /// Record number to its place in `rows`.
+    at: Map<norma.core.RecNo, u64>
+    touched: Vec<norma.ontology.Touched>
+    bad: Vec<norma.core.Violation>
+    exists: bool
+    undo: Undo
+    next_record: u64
+}
+
+priv fn Work.put(mut k: Work, mut o: Overlay, row: norma.core.Row, op: u32) {
+    match k.at.get_cloned(row.rec) {
+        .Some(i) => { k.rows[i] = row.clone() },
+        .None => {
+            k.at.insert(row.rec, k.rows.len())
+            k.rows.push(row.clone())
+        },
+    }
+    k.touched.push(norma.ontology.Touched { id: row.id.clone(), operation: .Some(op) })
+    o.put(row, 0, mut k.undo)
+}
+
+priv fn violation(op: u32, id: norma.core.PublicId, rule: str, message: str, field: str) -> norma.core.Violation {
+    norma.core.Violation { operation: .Some(op), id: id.clone(), rule: rule.clone(), message: message.clone(), field: field.clone() }
+}
+
+/// Checks the write and puts its rows on top of `o`. After a failure `o` is as it was.
+pub fn admit(mut o: Overlay, g: Ground, w: norma.core.Write, max_bytes: u64) -> Accepted needs { Lookups } fails { norma.core.Fault }
+    ensures { a => a.ids.len() == w.operations.len() && a.next_record >= g.next_record }
+{
+    let k = Work { rows: [], at: Map.new(), touched: [], bad: [], exists: false, undo: Undo.new(), next_record: g.next_record }
+    let done = try { admit_all(mut o, g, w, mut k)? }
+    if done is .Ok(_) && k.bad.is_empty() {
+        // A record that this write both made and deleted leaves nothing to store.
+        let rows = [r.clone() for r in k.rows if r.record is .Some(_) || r.rec.n < g.next_record]
+        let bytes = packed_len<Vec<norma.core.Row>>(rows)
+        if bytes <= max_bytes {
+            return Accepted { rows, bytes, ids: [target_of(op) for op in w.operations], next_record: k.next_record }
+        }
+        o.revert(move k.undo)
+        fail norma.core.Fault.of(.TooLarge, "the records that this write changes take $bytes bytes, and at most $max_bytes fit in one commit")
+    }
+    o.revert(move k.undo)
+    if move done is .Err(f) { fail f }
+    let code: norma.core.Code = if k.exists { .AlreadyExists } else { .RuleViolation }
+    let first = k.bad[0].message.clone()
+    k.bad.truncate(100)
+    fail norma.core.Fault { code, message: first, violations: k.bad }
+}
+
+priv fn index_fault<T>(move r: Result<T, norma.core.IndexError>) -> T fails { norma.core.Fault } {
+    match move r { .Ok(x) => move x, .Err(e) => fail e.fault() }
+}
+
+priv fn admit_all(mut o: Overlay, g: Ground, w: norma.core.Write, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
+    let cache: Map<norma.core.PublicId, Option<Found>> = Map.new()
+    if g.folded.views.len() > 0 {
+        let none: Map<norma.core.PublicId, Option<Found>> = Map.new()
+        let names = names_of(w)
+        let found = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache: none }.find_many(names))?
+        let i: u64 = 0
+        for f in move found {
+            cache.insert(names[i].clone(), move f)
+            i += 1
+        }
+    }
+    for i in 0..w.operations.len() { apply(mut o, g, cache, w.operations[i], i.to_u32(), mut k)? }
+    if !k.bad.is_empty() { return }
+    // Ends may have been put after the relation, so their numbers are looked up last.
+    for i in 0..k.rows.len() {
+        let r = k.rows[i].clone()
+        let .Relation { no, .. } = r.type_no else { continue }
+        let .Some(record) = r.record else { continue }
+        let .Relation(key) = record.body else { continue }
+        let scene = Scene { overlay: o, folded: g.folded, purges: g.purges, cache }
+        let ends = index_fault(try scene.find_many([key.source.clone(), key.destination.clone()]))?
+        // A missing end is a violation, which the check below reports.
+        if ends[0] is .Some(a) && ends[1] is .Some(b) {
+            let t: norma.core.RowType = .Relation { no, source: a.rec, destination: b.rec }
+            k.rows[i].type_no = t
+            o.set_type(r.id, t)
+        }
+    }
+    let scene = Scene { overlay: o, folded: g.folded, purges: g.purges, cache }
+    let more = index_fault(try { provide { norma.core.Neighbourhood.In(scene) } { g.folded.ontology.check(k.touched)? } })?
+    for v in more { k.bad.push(v.clone()) }
+}
+
+priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<Found>>, op: norma.core.Operation, n: u32, mut k: Work)
+    needs { Lookups } fails { norma.core.Fault }
+{
+    let id = target_of(op)
+    let old = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(id))?
+    match op {
+        .Put(r) => store(mut o, g, old, r, n, mut k),
+        .Create(r) => {
+            if old is .Some(_) {
+                k.exists = true
+                k.bad.push(violation(n, id, "already_exists", "the record already exists", ""))
+            } else { store(mut o, g, old, r, n, mut k) }
+        },
+        .Patch { set, unset, .. } => {
+            let .Some(f) = old else { fail missing(id) }
+            let r = f.record.clone()
+            for x in set { set_field(mut r, x)? }
+            for x in unset { unset_field(mut r, x)? }
+            store(mut o, g, old, r, n, mut k)
+        },
+        .Delete(_) => {
+            let .Some(f) = old else { return }
+            let links: Vec<norma.core.PublicId> = []
+            if !id.is_relation() { links = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.links(id))? }
+            for x in links {
+                let found = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(x))?
+                if found is .Some(l) { drop_row(mut o, g, l, n, mut k) }
+            }
+            drop_row(mut o, g, f, n, mut k)
+        },
+        .Combine { into_id, .. } => {
+            let .Some(f) = old else { fail missing(id) }
+            let into = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(into_id))?
+            let .Some(t) = into else { fail missing(into_id) }
+            if id == into_id || !(f.record.body is .Entity { .. }) || !(t.record.body is .Entity { .. }) {
+                fail norma.core.Fault.of(.BadRequest, "combine needs two different entities")
+            }
+            // Redirects stay one step long, so they can't form a loop.
+            if t.record.same_as is .Some(_) { fail norma.core.Fault.of(.BadRequest, "the target was itself combined into another entity") }
+            let r = f.record.clone()
+            r.same_as = .Some(into_id.clone())
+            store_as(mut o, g, old, r, n, mut k)
+        },
+        .Uncombine(_) => {
+            let .Some(f) = old else { fail missing(id) }
+            let r = f.record.clone()
+            r.same_as = .None
+            store_as(mut o, g, old, r, n, mut k)
+        },
+    }
+}
+
+priv fn missing(id: norma.core.PublicId) -> norma.core.Fault { norma.core.Fault.of(.NotFound, "${id.text()} doesn't exist") }
+
+/// Stores a whole record. A combined entity stays combined until that is undone.
+priv fn store(mut o: Overlay, g: Ground, old: Option<Found>, new: norma.core.Record, n: u32, mut k: Work) {
+    let r = new.clone()
+    r.same_as = if old is .Some(f) { f.record.same_as.clone() } else { .None }
+    store_as(mut o, g, old, r, n, mut k)
+}
+
+priv fn store_as(mut o: Overlay, g: Ground, old: Option<Found>, new: norma.core.Record, n: u32, mut k: Work) {
+    let r = new.clone()
+    let before = k.bad.len()
+    let kind = g.folded.ontology.accept(mut r, .Some(n), mut k.bad)
+    check_vectors(g.settings, r, n, mut k.bad)
+    let acl = norma.core.NOBODY
+    if r.acl is .Some(name) {
+        match g.acls.find(name) {
+            .Some(a) => { acl = a },
+            .None => k.bad.push(violation(n, r.id, "unknown_acl", "there is no access list $name", "acl")),
+        }
+    }
+    let .Some(t) = kind else { return }
+    if k.bad.len() > before { return }
+    let type_no: norma.core.RowType = match t {
+        .Entity(x) => .Entity(x),
+        .Passage(x) => .Passage(x),
+        .Relation(x) => .Relation { no: x, source: norma.core.RecNo.of(0), destination: norma.core.RecNo.of(0) },
+    }
+    let rec = match old {
+        .Some(f) => f.rec,
+        .None => {
+            k.next_record += 1
+            norma.core.RecNo.of(k.next_record - 1)
+        },
+    }
+    k.put(mut o, norma.core.Row { rec, id: r.id.clone(), type_no, acl, record: .Some(r) }, n)
+}
+
+/// The row of a delete keeps the access list that the record had.
+priv fn drop_row(mut o: Overlay, g: Ground, f: Found, n: u32, mut k: Work) {
+    let id = f.record.id.clone()
+    let ontology = g.folded.ontology
+    let type_no: norma.core.RowType = match f.record.body {
+        .Entity { .. } => .Entity(ontology.type_id(id.type_name) ?? norma.core.TypeNo { n: 0 }),
+        .Passage(_) => .Passage(ontology.type_id(id.type_name) ?? norma.core.TypeNo { n: 0 }),
+        .Relation(key) => .Relation {
+            no: if ontology.relation_named(key.type_name) is .Some(x) { x.id } else { norma.core.RelationNo { n: 0 } },
+            source: norma.core.RecNo.of(0), destination: norma.core.RecNo.of(0),
+        },
+    }
+    let acl = if f.record.acl is .Some(name) { g.acls.find(name) ?? norma.core.NOBODY } else { norma.core.NOBODY }
+    k.put(mut o, norma.core.Row { rec: f.rec, id, type_no, acl, record: .None }, n)
+}
+
+priv fn space(s: norma.core.Settings, name: str, kind: norma.core.SpaceKind) -> Option<u64> {
+    for x in s.spaces { if x.name == name && x.kind == kind { return .Some(x.dimensions.to_u64()) } }
+    .None
+}
+
+priv fn check_vectors(s: norma.core.Settings, r: norma.core.Record, n: u32, mut bad: Vec<norma.core.Violation>) {
+    let seen: Vec<str> = []
+    let wrong = ""
+    for v in r.vectors {
+        if space(s, v.space, .Dense) != .Some(v.values.len()) || seen.contains(v.space) { wrong = v.space.clone() }
+        seen.push(v.space.clone())
+    }
+    for v in r.sparse {
+        let ok = space(s, v.space, .Sparse) is .Some(_) && v.indices.len() == v.weights.len() && !seen.contains(v.space)
+        for i in 1..std.num.max(v.indices.len(), 1) { if v.indices[i] <= v.indices[i - 1] { ok = false } }
+        if !ok { wrong = v.space.clone() }
+        seen.push(v.space.clone())
+    }
+    for v in r.tokens {
+        let ok = match space(s, v.space, .Multi) { .Some(d) => v.values.len() == v.count.to_u64() * d, .None => false }
+        if !ok || seen.contains(v.space) { wrong = v.space.clone() }
+        seen.push(v.space.clone())
+    }
+    if wrong != "" { bad.push(violation(n, r.id, "vector_space", "the vector for $wrong doesn't match a vector space of this namespace", "vectors.$wrong")) }
+}
+
+priv fn wrong_field(name: str) -> norma.core.Fault { norma.core.Fault { code: .BadRequest, message: "this record can't have the field $name", field: name.clone(), violations: [] } }
+
+/// Replaces one field, as a patch does.
+pub fn set_field(mut r: norma.core.Record, f: norma.core.Field) fails { norma.core.Fault } {
+    match f {
+        .Property(p) => {
+            r.properties.retain { x => x.name != p.name }
+            let at: u64 = 0
+            while at < r.properties.len() && r.properties[at].name < p.name { at += 1 }
+            let _ = try r.properties.insert(at, p.clone())
+        },
+        .Aliases(names) => {
+            if !(r.body is .Entity { .. }) { fail wrong_field("aliases") }
+            r.body = .Entity { aliases: names.clone() }
+        },
+        .Text(_) | .Document(_) | .Position(_) | .Mentions(_) => {
+            let .Passage(p) = r.body else { fail wrong_field("text") }
+            let q = p.clone()
+            match f {
+                .Text(x) => { q.text = x.clone() },
+                .Document(x) => { q.document = .Some(x.clone()) },
+                .Position(x) => { q.position = .Some(x) },
+                .Mentions(x) => { q.mentions = x.clone() },
+                _ => (),
+            }
+            r.body = .Passage(q)
+        },
+        .Source(x) => { r.meta.source = .Some(x.clone()) },
+        .Confidence(x) => { r.meta.confidence = .Some(x) },
+        .ValidFrom(x) => { r.meta.valid_from = .Some(x) },
+        .ValidTo(x) => { r.meta.valid_to = .Some(x) },
+        .Acl(x) => { r.acl = .Some(x.clone()) },
+        .Vector(v) => {
+            r.vectors.retain { x => x.space != v.space }
+            r.vectors.push(v.clone())
+        },
+        .Sparse(v) => {
+            r.sparse.retain { x => x.space != v.space }
+            r.sparse.push(v.clone())
+        },
+        .Tokens(v) => {
+            r.tokens.retain { x => x.space != v.space }
+            r.tokens.push(v.clone())
+        },
+    }
+}
+
+/// Clears one field, as a patch does. Names are those of the API.
+pub fn unset_field(mut r: norma.core.Record, name: str) fails { norma.core.Fault } {
+    if name.starts_with("properties.") {
+        let p = name[11..name.len()].clone()
+        r.properties.retain { x => x.name != p }
+        return
+    }
+    if name.starts_with("vectors.") {
+        let s = name[8..name.len()].clone()
+        r.vectors.retain { x => x.space != s }
+        r.sparse.retain { x => x.space != s }
+        r.tokens.retain { x => x.space != s }
+        return
+    }
+    match name {
+        "aliases" => { if r.body is .Entity { .. } { r.body = .Entity { aliases: [] } } },
+        "source" => { r.meta.source = .None },
+        "confidence" => { r.meta.confidence = .None },
+        "valid_from" => { r.meta.valid_from = .None },
+        "valid_to" => { r.meta.valid_to = .None },
+        "acl" => { r.acl = .None },
+        "document" | "position" | "mentions" => {
+            let .Passage(p) = r.body else { fail wrong_field(name) }
+            let q = p.clone()
+            if name == "document" { q.document = .None } else if name == "position" { q.position = .None } else { q.mentions = [] }
+            r.body = .Passage(q)
+        },
+        _ => fail wrong_field(name),
+    }
+}

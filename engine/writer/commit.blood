@@ -1,0 +1,415 @@
+/// Commits: what goes into the next root, and what happens once its outcome is known.
+namespace norma.writer
+
+/// What the next commit tries to carry.
+priv struct Load {
+    job: Option<norma.core.JobCommit>
+    change: Option<norma.core.Change>
+    command: Option<Asked>
+    items: u64
+}
+
+/// A purge or branch command is planned at most this often while folds are still missing.
+priv const COMMIT_PAUSE_NS: i64 = 1_000_000
+
+/// Builds the next root if there is something to commit and none is on its way. True if there is a
+/// new shipment. Call it after every step, and at least once per commit interval.
+pub fn Node.seal(mut n: Node) -> bool needs { Ports } {
+    if n.lost is .Some(_) || !n.flight.is_empty() { return false }
+    release_held(mut n)
+    let now = norma.core.Timer.now_ns()
+    let waited = now - n.last_sent >= n.root.settings.commit_interval_ms.to_i64() * 1_000_000
+    let hurry = n.closing || !n.commands.is_empty()
+    if !n.queue.is_empty() && !waited && !hurry { return false }
+    let load = Load { job: .None, change: .None, command: .None, items: 0 }
+    if n.queue.is_empty() && !n.commands.is_empty() {
+        match (try plan(mut n)) {
+            .Ok(.Ready(change)) => {
+                load.change = .Some(change)
+                load.command = .Some(n.commands[0].clone())
+            },
+            .Ok(.Rows { .. }) => {
+                drop_command(mut n, norma.core.Fault.of(.NotReady, "merging changed records isn't supported yet"))
+                return false
+            },
+            .Ok(.FoldFirst(b)) => {
+                if !n.root.tail.any({ t => t.branch == b }) {
+                    drop_command(mut n, norma.core.Fault.of(.Internal, "the plan waits for a fold that is done"))
+                    return false
+                }
+                norma.core.Jobs.want_fold(n.ns, b)
+            },
+            .Err(f) => {
+                drop_command(mut n, f)
+                return false
+            },
+        }
+        // Writes from an old log may have been queued by the plan.
+        if !n.queue.is_empty() { return false }
+    }
+    // A command changes the root alone, so that nothing else can make its plan stale.
+    if load.command is .None {
+        if !waited && n.queue.is_empty() { return false }
+        load.job = norma.core.Jobs.ready(n.ns)
+        load.change = norma.core.Upkeep.ready(n.ns)
+        load.items = fitting(n)
+        if load.job is .None && load.change is .None && load.items == 0 { return false }
+    }
+    loop {
+        match move (try build(n, load, now)) {
+            .Ok(f) => {
+                launch(mut n, move f, load.items)
+                n.last_sent = now
+                n.stuck = ""
+                return true
+            },
+            .Err(e) => {
+                // Extra work never holds up writes. What is refused is planned again from a newer root.
+                if load.command is .Some(_) {
+                    give_up_change(mut n, load.change)
+                    drop_command(mut n, norma.core.Fault.of(.VersionChanged, e.why))
+                    return false
+                }
+                if load.change is .Some(_) {
+                    give_up_change(mut n, load.change)
+                    load.change = .None
+                } else if load.job is .Some(_) { load.job = .None } else {
+                    n.stuck = e.why.clone()
+                    return false
+                }
+                if load.job is .None && load.items == 0 { return false }
+            },
+        }
+    }
+}
+
+priv fn give_up_change(mut n: Node, c: Option<norma.core.Change>) needs { UploadBook } {
+    if c is .Some(x) { UploadBook.settled(n.ns, ids_of(x.uploads)) }
+}
+
+priv fn drop_command(mut n: Node, f: norma.core.Fault) {
+    let a = n.commands.remove(0) ?? return
+    say_command(mut n, a.ticket, .Err(f.clone()))
+}
+
+/// Lets the writes in that waited for commands, once those are done.
+priv fn release_held(mut n: Node) needs { Ports } {
+    if !n.commands.is_empty() || n.held.is_empty() { return }
+    for x in std.mem.replace(mut n.held, []) { n.submit(x.0, x.1) }
+}
+
+/// How many queued writes fit in one commit.
+priv fn fitting(n: Node) -> u64 ensures { k => k <= n.queue.len() } {
+    if n.root.tail.len() + BRANCHES_PER_COMMIT > TAIL_ENTRIES || stored_batches(n.root) + BRANCHES_PER_COMMIT > norma.core.LARGE_BATCHES_MAX { return 0 }
+    let bytes: u64 = 0
+    let branches: Vec<norma.core.BranchNo> = []
+    for i in 0..n.queue.len() {
+        bytes += n.queue[i].done.bytes
+        if !branches.contains(n.queue[i].branch) { branches.push(n.queue[i].branch) }
+        if i > 0 && (bytes > WRITE_BYTES || branches.len() > BRANCHES_PER_COMMIT) { return i }
+    }
+    n.queue.len()
+}
+
+/// Request IDs whose batch isn't in the tail any more, or was replaced there.
+priv fn leaving(n: Node, next: norma.core.Root) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for t in n.root.tail {
+        let stays = false
+        for u in next.tail {
+            if u.branch == t.branch && u.seq == t.seq { stays = match t.data { .Stored(r) => u.data == .Stored(r), .Inline(_) => true } }
+        }
+        if !stays && seen.insert(t.seq.n) { for at in n.ids.unlisted(t.seq) { out.push(at) } }
+    }
+    out
+}
+
+/// The highest `floor` that is allowed now. It never passes the base of a `fast` write that isn't
+/// committed, or a restart couldn't tell whether that write was applied.
+priv fn next_floor(n: Node, now: i64) -> norma.core.Seq ensures { f => f.n >= n.root.floor.n && f.n <= n.root.seq.n } {
+    let f = n.ids.floor_for(norma.core.REQUEST_IDS_MAX - WRITES_PER_COMMIT)
+    for t in n.times { if now - t.1 >= IDS_NS && t.0.n > f.n { f = t.0 } }
+    for x in n.queue { if x.logged { if x.write.base is .Some(b) { if b.n < f.n { f = b } } } }
+    if f.n > n.root.seq.n { f = n.root.seq }
+    if f.n < n.root.floor.n { n.root.floor } else { f }
+}
+
+/// The root's request list: a few in place, or pages that merge as they grow.
+priv fn list_requests(n: Node, mut f: Flight, floor: norma.core.Seq, mut c: Cargo) -> norma.core.Paged<norma.core.SeenRequest> needs { UploadBook } {
+    let kept: Vec<IdPage> = []
+    for p in n.pages { if p.places.any({ at => match n.ids.row(at) { .Some(s) => s.seq.n > floor.n, .None => false } }) { kept.push(p.clone()) } }
+    let places: Vec<u64> = []
+    for at in n.loose { places.push(at) }
+    for at in f.listing { places.push(at) }
+    let rows: Vec<norma.core.SeenRequest> = []
+    let left: Vec<u64> = []
+    for at in places { if n.ids.row(at) is .Some(s) { if s.seq.n > floor.n { rows.push(s.clone()); left.push(at) } } }
+    let few = rows.len() + f.bare.len() <= IDS_IN_ROOT && kept.is_empty()
+    if few || (rows.is_empty() && f.bare.is_empty()) {
+        f.listing = left
+        if few {
+            for s in f.bare { rows.push(s.clone()) }
+            return .Here(rows)
+        }
+        f.pages = kept.clone()
+        return .Pages([p.object for p in kept])
+    }
+    // Merging a page with one at most twice its size keeps the number of pages small, and rewrites
+    // each ID only a few times.
+    while kept.len() > 0 {
+        let last = kept[kept.len() - 1].clone()
+        if last.places.len() > 2 * (left.len() + f.bare.len()) || last.places.len() + left.len() + f.bare.len() > IDS_PER_PAGE { break }
+        for at in last.places { if n.ids.row(at) is .Some(s) { if s.seq.n > floor.n { rows.push(s.clone()); left.push(at) } } }
+        kept.truncate(kept.len() - 1)
+    }
+    for s in f.bare { rows.push(s.clone()) }
+    f.paged = true
+    f.listing = left.clone()
+    let page = c.add(n.ns, norma.core.encode_object<Vec<norma.core.SeenRequest>>(.Page, rows))
+    if page is .Some(r) { kept.push(IdPage { object: r, places: left.clone() }) }
+    f.pages = kept.clone()
+    .Pages([p.object for p in kept])
+}
+
+/// Adds a new number to the restriction of its public ID, if there is one.
+priv fn restrict_new(mut r: norma.core.Root, rows: Vec<norma.core.Row>, first_new: u64) {
+    let all = r.restricted.here()
+    if all.is_empty() { return }
+    let changed = false
+    for row in rows {
+        if row.rec.n < first_new || row.record is .None { continue }
+        for x in mut all { if x.id == row.id { x.records.push(row.rec); changed = true } }
+    }
+    if changed { r.restricted = .Here(all) }
+}
+
+/// A copy of the root that is about to be replaced, if one is due. While a purge still hides, none is
+/// taken, because it would refer to the purged data.
+priv fn add_backup(n: Node, mut next: norma.core.Root, wall: i64, mut c: Cargo) needs { UploadBook } {
+    if n.root.seq.n == 0 || next.purges.any({ p => p.stage is .Started || p.stage is .Hidden || p.stage is .Rewriting }) { return }
+    let now = seconds(wall)
+    if !backup_due([seconds(b.time) for b in next.backups], now) { return }
+    let .Some(r) = c.add(n.ns, norma.core.encode_object<norma.core.Root>(.RootBackup, n.stored)) else { return }
+    let daily = !next.backups.any({ b => seconds(b.time) / 86_400 == now / 86_400 })
+    let all = next.backups.clone()
+    all.push(norma.core.Backup { object: r, seq: n.root.seq, time: wall, daily })
+    let keep = backups_to_keep([seconds(b.time) for b in all], now)
+    next.backups = [all[i].clone() for i in 0..all.len() if keep.contains(i)]
+}
+
+priv fn seconds(wall: i64) -> u64 { std.num.max(wall, 0).to_u64() / 1_000_000_000 }
+
+/// Builds the next root. Nothing in `n` changes, so a refused one costs nothing.
+priv fn build(n: Node, load: Load, now: i64) -> Flight needs { UploadBook, norma.core.Timer, norma.core.Jobs } fails { norma.core.RootRefused } {
+    let cargo = Cargo { objects: [] }
+    let done = try build_with(n, load, now, mut cargo)
+    match move done {
+        .Ok(f) => {
+            let g = move f
+            for x in cargo.objects { g.uploads.push(x.0.id) }
+            let bare = std.mem.replace(mut g.ship, .None)
+            if move bare is .Some(s) { g.ship = .Some(Shipment { key: s.key.clone(), ns: s.ns.clone(), objects: move cargo.objects, root: s.root.clone(), was: s.was.clone() }) }
+            g
+        },
+        .Err(e) => {
+            Cargo.abandon(move cargo, n.ns)
+            fail e
+        },
+    }
+}
+
+priv fn build_with(n: Node, load: Load, now: i64, mut cargo: Cargo) -> Flight needs { UploadBook, norma.core.Timer, norma.core.Jobs } fails { norma.core.RootRefused } {
+    let next = n.root.clone()
+    let seq = norma.core.Seq { n: n.root.seq.n + 1 }
+    next.seq = seq
+    next.commit = norma.core.Timer.random()
+    let fresh: Set<norma.core.ObjectId> = Set.new()
+    let f = Flight {
+        next: n.root.clone(), stored: n.stored.clone(), items: [], command: load.command.clone(), uploads: [],
+        bare: [], listing: [], pages: [], paged: false, ship: .None,
+    }
+    if load.job is .Some(j) {
+        // Any object that a job made is still pending there. Another reference would break invariant 4.
+        if !norma.core.Jobs.pending(n.ns).contains(j.manifest.id) || !next.apply_job(j) { fail norma.core.RootRefused { why: "the job doesn't fit the root any more" } }
+        let _ = fresh.insert(j.manifest.id)
+    }
+    if load.change is .Some(c) {
+        for u in c.uploads { if UploadBook.is_pending(n.ns, u.id) { let _ = fresh.insert(u.id); f.uploads.push(u.id) } }
+        for e in c.edits { try { next.edit(e, seq)? } catch { e => fail norma.core.RootRefused { why: e.why.clone() } } }
+    }
+    if load.command is .Some(a) { f.bare.push(stamped(a.request, seq)) }
+    add_writes(n, load.items, seq, mut next, mut f, mut cargo)?
+    f.listing = leaving(n, next)
+    next.floor = next_floor(n, now)
+    next.requests = list_requests(n, mut f, next.floor, mut cargo)
+    add_backup(n, mut next, norma.core.Timer.wall_ns(), mut cargo)
+    page_lists(mut next, n.ns, mut cargo)
+    let stored = page_root(next, n.root, n.stored, n.ns, mut cargo)
+    for x in cargo.objects { let _ = fresh.insert(x.0.id) }
+    let sealed = seal_root(stored, n.stored, fresh)?
+    f.next = next
+    f.stored = stored
+    f.ship = .Some(Shipment { key: norma.core.root_key(n.ns), ns: n.ns.clone(), objects: [], root: sealed.bytes.clone(), was: n.etag.clone() })
+    f
+}
+
+/// Joins the first `count` queued writes into one batch per branch.
+priv fn add_writes(n: Node, count: u64, seq: norma.core.Seq, mut next: norma.core.Root, mut f: Flight, mut cargo: Cargo) needs { UploadBook } fails { norma.core.RootRefused } {
+    if count == 0 { return }
+    let first_new = n.root.counters.next_record
+    let branches: Vec<norma.core.BranchNo> = []
+    for i in 0..count { if !branches.contains(n.queue[i].branch) { branches.push(n.queue[i].branch) } }
+    let batches: Vec<(norma.core.BranchNo, norma.core.Batch)> = []
+    let bytes: u64 = 0
+    next.counters.next_record = n.queue[count - 1].done.next_record
+    for b in branches {
+        let mine = [i for i in 0..count if n.queue[i].branch == b]
+        let requests = [stamped(n.queue[i].request, seq) for i in mine]
+        let joined = join_rows([n.queue[i].done.rows.clone() for i in mine], first_new)
+        if joined.0.is_empty() {
+            for s in requests { f.bare.push(s.clone()) }
+            continue
+        }
+        restrict_new(mut next, joined.0, first_new)
+        let batch = norma.core.Batch { requests, rows: joined.0, replaces: joined.1 }
+        bytes += packed_len<norma.core.Batch>(batch)
+        batches.push((b, batch))
+    }
+    let inline = bytes <= norma.core.INLINE_BATCH_MAX && inline_bytes(next) + bytes <= norma.core.INLINE_TOTAL_MAX
+    for x in batches {
+        let data: norma.core.TailData = if inline { .Inline(x.1.clone()) } else {
+            match cargo.add(n.ns, norma.core.encode_object<norma.core.Batch>(.Batch, x.1)) { .Some(r) => .Stored(r), .None => fail norma.core.RootRefused { why: "this node isn't the writer" } }
+        }
+        try { next.add_rows(x.0, seq, x.1.rows.len().to_u32(), data)? } catch { e => fail norma.core.RootRefused { why: e.why.clone() } }
+    }
+}
+
+/// The root is on its way: its writes leave the queue.
+priv fn launch(mut n: Node, move f: Flight, count: u64) {
+    let g = move f
+    let all = std.mem.replace(mut n.queue, [])
+    for x in move all { if g.items.len() < count { g.items.push(move x) } else { n.queue.push(move x) } }
+    for x in g.items {
+        for i in 0..n.desks.len() { if n.desks[i] == x.branch { n.overlays[i].commit(x.done.rows, g.next.seq.n) } }
+    }
+    n.flight.push(move g)
+}
+
+/// What has to be delivered, once. The caller keeps it until the outcome is known.
+pub fn Node.take_shipment(mut n: Node) -> Option<Shipment> {
+    if n.flight.is_empty() { return .None }
+    let s = n.flight[0].ship.clone()
+    n.flight[0].ship = .None
+    s
+}
+
+/// Stores the objects of a shipment and then replaces the root. `Open` means to try again with the
+/// same shipment: nothing else may be sent until its outcome is known.
+pub fn Shipment.deliver(s: Shipment, tries: u64) -> Settled needs { norma.core.ObjectStore, norma.core.Timer } requires tries > 0 {
+    for x in s.objects {
+        if !put_object(x.0.id.key(s.ns), x.1, tries) { return .Open { detail: "an upload didn't finish" } }
+    }
+    replace_root(s.key, s.root, .Some(s.was.clone()), tries)
+}
+
+/// Takes the outcome of a shipment. `Open` changes nothing: an unknown outcome gives up nothing.
+pub fn Node.settle(mut n: Node, outcome: Settled) needs { Ports } {
+    if n.flight.is_empty() { return }
+    match outcome {
+        .Open { .. } => (),
+        .Applied { etag, proven } => landed(mut n, etag, proven),
+        .Replaced { .. } => n.lose(norma.core.Fault.of(.NotWriter, "another node took over this namespace")),
+        .Vanished => n.lose(norma.core.Fault.of(.DamagedObject, "the root of this namespace is gone")),
+    }
+}
+
+priv fn landed(mut n: Node, etag: str, proven: i64) needs { Ports } {
+    let f = n.flight.remove(0) ?? return
+    let seq = f.next.seq
+    n.root = f.next.clone()
+    n.stored = f.stored.clone()
+    n.etag = etag.clone()
+    n.proven = std.num.max(n.proven, proven)
+    for x in f.items {
+        // A request without rows is in `bare` instead.
+        if f.bare.any({ s => s.request == x.request.request }) { continue }
+        let seen = stamped(x.request, seq)
+        let place = n.ids.add(seen, false)
+        assert place is .Some(_)
+    }
+    let bare: Vec<u64> = []
+    for s in f.bare { bare.push(n.ids.add(s, true) ?? continue) }
+    n.ids.mark_listed(f.listing)
+    n.pages = f.pages.clone()
+    n.loose = []
+    if f.paged {
+        let last = n.pages.len() - 1
+        for at in bare { n.pages[last].places.push(at) }
+    } else if n.root.requests is .Here(_) {
+        for at in f.listing { n.loose.push(at) }
+        for at in bare { n.loose.push(at) }
+    }
+    n.ids.forget(n.root.floor)
+    let now = norma.core.Timer.now_ns()
+    if n.times.is_empty() || now - n.times[n.times.len() - 1].1 >= 60_000_000_000 { n.times.push((seq, now)) }
+    let floor = n.root.floor
+    n.times.retain { t => t.0.n > floor.n }
+    UploadBook.settled(n.ns, f.uploads)
+    let settled: u64 = 0
+    for x in f.items {
+        if x.logged { settled += logged_of(x.write).size() }
+        for t in x.tickets { say(mut n, t, .Ok(norma.core.WriteReply { seq: .Some(seq), ids: x.done.ids.clone(), replayed: false, upload_lag_ns: 0 })) }
+    }
+    if f.command is .Some(a) {
+        // A command can change anything, so the lookups start again from the root.
+        n.desks = []
+        n.overlays = []
+        n.folds = []
+        n.commands.retain { b => b.ticket != a.ticket }
+        say_command(mut n, a.ticket, .Ok(norma.core.CommandReply { seq, replayed: false }))
+    }
+    tidy_log(mut n, settled)
+    norma.core.Jobs.observe(n.ns, n.root)
+    norma.core.Upkeep.observe(n.ns, n.root)
+}
+
+/// Shrinks the log. For a purge it is always rewritten, because old frames may hold the records.
+priv fn tidy_log(mut n: Node, settled: u64) needs { Ports } {
+    let newest = norma.core.Seq { n: 0 }
+    for p in n.root.purges { if p.seq.n > newest.n { newest = p.seq } }
+    if n.log.is_empty() {
+        UploadBook.log_erased(n.ns, n.root.seq)
+        return
+    }
+    n.log[0].settle(settled)
+    let erase = UploadBook.erased(n.ns).n < newest.n
+    if !erase && !n.log[0].wants_rewrite() { return }
+    // Writes from before the purge were all committed before it, so none of them is kept.
+    let keep = unsettled(n)
+    if (try n.log[0].rewrite(keep)) is .Ok(_) && n.log[0].is_alone() { UploadBook.log_erased(n.ns, n.root.seq) }
+}
+
+/// This node isn't the writer any more. Nobody is told that a write failed if it may have landed.
+pub fn Node.lose(mut n: Node, f: norma.core.Fault) needs { norma.core.Jobs, norma.core.Upkeep, UploadBook } {
+    if n.lost is .Some(_) { return }
+    n.lost = .Some(f.clone())
+    let unknown = norma.core.Fault.of(.OutcomeUnknown, "the node lost the namespace while this was committing. Send the same request again")
+    for g in std.mem.replace(mut n.flight, []) {
+        for x in g.items { for t in x.tickets { say(mut n, t, .Err(unknown.clone())) } }
+        if g.command is .Some(a) {
+            say_command(mut n, a.ticket, .Err(unknown.clone()))
+            n.commands.retain { b => b.request.request != a.request.request }
+        }
+    }
+    for x in std.mem.replace(mut n.queue, []) { for t in x.tickets { say(mut n, t, .Err(f.clone())) } }
+    for x in std.mem.replace(mut n.held, []) { say(mut n, x.0, .Err(f.clone())) }
+    for a in std.mem.replace(mut n.commands, []) { say_command(mut n, a.ticket, .Err(f.clone())) }
+    // The local log stays on the disk. The next start on this node reports what it holds.
+    n.log = []
+    norma.core.Jobs.forget(n.ns)
+    norma.core.Upkeep.forget(n.ns)
+    UploadBook.close(n.ns)
+}
+
+priv fn stamped(s: norma.core.SeenRequest, seq: norma.core.Seq) -> norma.core.SeenRequest { norma.core.SeenRequest { request: s.request.clone(), digest: s.digest, seq } }

@@ -1,0 +1,77 @@
+/// The writer as other areas see it, on real threads.
+namespace norma.writer
+
+layer norma.core.Timer.Test: norma.core.Timer needs { std.sys.Clock } {
+    let draws: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)
+    fn now_ns() -> i64 { std.sys.Clock.now().to_i64() }
+    fn wall_ns() -> i64 { 1_700_000_000_000_000_000 + std.sys.Clock.now().to_i64() }
+    fn sleep_ns(ns: i64) { std.sys.Clock.sleep(std.time.Duration { ns }) }
+    fn random() -> norma.core.Id128 { let n = draws.fetch_add(1, .SeqCst); norma.core.Id128 { hi: std.hash.mix64(n), lo: n } }
+}
+
+layer norma.core.Caretaker.Off: norma.core.Caretaker {
+    fn step(_ns: str) -> bool { false }
+    fn waiting_for(_ns: str, _purge: norma.core.Id128) -> Vec<norma.core.WaitingFor> { [] }
+}
+
+priv fn one_put(ns: str, client: u64, i: u64) -> norma.core.Write {
+    let id = norma.core.RequestId { text: "$ns-$client-$i-request" }
+    norma.core.Write {
+        request: id, digest: norma.core.Digest { hi: client, lo: i }, base: .None, branch: "main", mode: if i % 2 == 0 { .Durable } else { .Fast },
+        operations: [.Put(norma.core.Record.entity(norma.core.PublicId.of("T", "c$client-$i")))],
+    }
+}
+
+/// How many of a client's writes were confirmed under the numbers they asked for, each sent twice.
+priv fn client(ns: str, n: u64, count: u64) -> u64 needs { norma.core.Writer } {
+    let good = 0u64
+    for i in 0..count {
+        let w = one_put(ns, n, i)
+        let a = try norma.core.Writer.write(ns, w)
+        let b = try norma.core.Writer.write(ns, w)
+        if a is .Ok(x) { if b is .Ok(y) { if !x.replayed && y.replayed && x.ids == y.ids { good += 1 } } }
+    }
+    good
+}
+
+priv fn made(ns: str) -> bool needs { norma.core.Writer } {
+    let r = try norma.core.Writer.create(ns, norma.core.RequestId { text: "create-namespace-$ns" }, norma.core.Settings.new(true), SCHEMA)
+    r is .Ok(x) && !x.replayed
+}
+priv fn remembered(ns: str, id: str) -> bool needs { norma.core.Writer } {
+    let r = try norma.core.Writer.request_seq(ns, norma.core.RequestId { text: id.clone() })
+    r is .Ok(.Some(_))
+}
+
+test "threads write to several namespaces at once, and a restart finds everything" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Live, norma.core.Timer.Test, norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 1 }), norma.store.Sim(0), std.sys.MemFs,
+        UploadBook.InMemory, Minds.Memory, norma.core.Jobs.Fake(0, 8), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+        norma.core.Commands.Fake, norma.core.Caretaker.Off,
+    } {
+        let c = RunConfig { node: "a", fast_dir: .Some("/fast"), tasks: 4, answer_ns: 20_000_000_000 }
+        provide { Hall.Live, norma.core.Writer.Live(c) } {
+            scope {
+                let run = fork { run_writers(c) }
+                for ns in ["one", "two"] { assert made(ns) }
+                let all = [fork { client(if k % 2 == 0 { "one" } else { "two" }, k, 10) } for k in 0..6u64]
+                for t in move all { assert t.join_ok() == 10 }
+                let missing = try norma.core.Writer.write("three", one_put("three", 0, 0))
+                assert missing is .Err(f) && f.code is .NamespaceNotFound
+                stop_writers()
+                run.join_ok()
+            }
+        }
+        provide { Hall.Live, norma.core.Writer.Live(c) } {
+            scope {
+                let run = fork { run_writers(c) }
+                for k in 0..6u64 {
+                    let ns = if k % 2 == 0 { "one" } else { "two" }
+                    for i in 0..10u64 { assert remembered(ns, "$ns-$k-$i-request") }
+                }
+                stop_writers()
+                run.join_ok()
+            }
+        }
+    }
+}
