@@ -1,24 +1,16 @@
-/// Clean-up and purges of the namespaces that this node writes, behind the services of `norma.core`.
-///
-/// The writer talks to a small **desk** and never waits for storage. One background task per
-/// namespace takes the namespace's [[Keeper]] off its shelf, does one piece of work, and puts it back.
 namespace norma.lifecycle
 
-/// A purge doesn't scan the bucket more often than this.
 priv const HURRY_NS: i64 = 30_000_000_000
 
-/// All the background work of one namespace, as a plain value that a test can drive by hand.
 pub struct Keeper {
     pub cleaner: Cleaner
     priv marks: Marks
     priv works: Map<norma.core.Id128, PurgeWork>
-    /// Whether the last change is still on its way to a commit.
     priv sent: bool
 }
 
 pub fn Keeper.new() -> Keeper { Keeper { cleaner: Cleaner.new(), marks: Marks.new(), works: Map.new(), sent: false } }
 
-/// `settled` means that the writer took the last change, and that `r` is from after its commit.
 pub fn Keeper.observe(mut k: Keeper, r: norma.core.Root, now: i64, settled: bool)
     requires r.is_loaded()
 {
@@ -33,7 +25,6 @@ pub fn Keeper.observe(mut k: Keeper, r: norma.core.Root, now: i64, settled: bool
     if settled { k.sent = false }
 }
 
-/// The next change, once, until it is settled.
 pub fn Keeper.ready(mut k: Keeper, r: norma.core.Root, wall_ns: i64) -> Option<norma.core.Change>
     requires r.is_loaded()
 {
@@ -46,7 +37,6 @@ pub fn Keeper.ready(mut k: Keeper, r: norma.core.Root, wall_ns: i64) -> Option<n
     .Some(change)
 }
 
-/// One piece of work. False if there is nothing to do now.
 pub fn Keeper.step(mut k: Keeper, ns: str, r: norma.core.Root) -> bool
     needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError }
@@ -72,10 +62,8 @@ pub fn Keeper.waiting_for(k: Keeper, purge: norma.core.Id128) -> Vec<norma.core.
 
 priv struct Desk {
     root: norma.core.Root
-    /// Whether `root` hasn't been shown to the keeper.
     fresh: bool
     change: Option<norma.core.Change>
-    /// The writer has taken `change`. The next root shows what became of it.
     taken: bool
     settled: bool
     waiting: Map<norma.core.Id128, Vec<norma.core.WaitingFor>>
@@ -103,8 +91,6 @@ priv fn Office.take(mut o: Office, ns: str) -> Option<norma.core.Change> {
     c
 }
 
-/// What one step needs: the keeper itself, the newest root, whether it is new, and whether the last
-/// change is settled.
 priv struct Shift { keeper: Keeper, root: norma.core.Root, fresh: bool, settled: bool }
 
 priv fn Office.begin(mut o: Office, ns: str) -> Option<Shift> {
@@ -117,7 +103,6 @@ priv fn Office.begin(mut o: Office, ns: str) -> Option<Shift> {
 }
 
 priv fn Office.end(mut o: Office, ns: str, move keeper: Keeper, change: Option<norma.core.Change>) {
-    // The namespace may have been forgotten meanwhile. Then the keeper's plans are worthless.
     let .Some(d) = o.desks.remove(ns) else { return }
     if change is .Some(_) { d.change = change.clone() }
     d.waiting = Map.new()
@@ -146,8 +131,6 @@ pub layer Live: norma.core.Upkeep, norma.core.Caretaker
         let .Some(s) = move shift else { return false }
         let k = move s.keeper
         if s.fresh || s.settled { k.observe(s.root, norma.core.Timer.now_ns(), s.settled) }
-        // A failed step is tried again later. It never leaves the keeper half changed in a way that
-        // matters, because every plan is checked against the root when it lands.
         let more = k.step(ns, s.root) catch { _ => false }
         let change = k.ready(s.root, norma.core.Timer.wall_ns())
         Shared.with_mutex(office, { mut o => o.end(ns, move k, change) })

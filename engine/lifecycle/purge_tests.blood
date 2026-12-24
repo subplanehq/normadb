@@ -1,7 +1,5 @@
 namespace norma.lifecycle
 
-/// Four people on `main`, two of whom know person 1. An older version of person 1 is masked, a
-/// snapshot and a branch still show it, and the branch also deleted person 2.
 priv fn busy_world() -> World
     needs { norma.core.RecordIndex, norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer, BucketControl }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.RootRefused, BadReference }
@@ -33,7 +31,6 @@ test "a purge removes every trace of a record and its relations, and nothing els
         w.run("purge", plan_purge("ns", w.root, [person(1), person(9)], "law", 0)?)?
         assert w.root.branches.here()[0].content != approved
         assert w.root.purges[0].count == 1
-        // A new person may take the ID meanwhile.
         w.write(norma.core.MAIN, [person_row(7, 1, "newcomer")])?
         w.fold(norma.core.MAIN)?
         w.settle(60)?
@@ -44,7 +41,6 @@ test "a purge removes every trace of a record and its relations, and nothing els
         assert w.mentions("plain") > 0
         assert w.whole()
         assert w.garbage()? == 0
-        // The snapshot still shows the others, and the relation between them is still on main.
         let old = read_manifest("ns", w.root.retained.here()[0].manifest)?
         assert old.records == 0 || old.records < 4
         assert numbers_of("ns", w.root, [person(0), person(1), person(2), knows_row(5, (0, 0), (2, 2)).id, knows_row(3, (0, 0), (1, 1)).id])?
