@@ -1,0 +1,351 @@
+/// Diffs and merges (docs/api.md, section 8).
+namespace norma.api
+
+/// The longest that one review may take.
+priv const REVIEW_NS: i64 = 30_000_000_000
+
+/// Reviews a merge on a root that is at least as new as `at` asks.
+priv fn reviewed(ns: str, c: Caller, branch: str, to_parent: bool, settled: Vec<norma.core.Settled>, at: norma.query.ReadAt) -> Shared<norma.query.Reviewed> from {}
+    needs {
+        norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex,
+        norma.core.Timer, std.tasks.Tasks,
+    }
+    fails { norma.core.Fault }
+{
+    let deadline = norma.core.Deadline { at_ns: norma.core.Timer.now_ns() + REVIEW_NS }
+    let state = norma.query.Snapshots.root(ns, at)?
+    let r: Result<Shared<norma.query.Reviewed>, norma.core.Fault> = Shared.with(state) { s => try norma.query.review(ns, s, c.groups.clone(), branch, to_parent, settled, deadline) }
+    Shared.release(move state)
+    match move r { .Ok(x) => move x, .Err(e) => fail e }
+}
+
+priv fn to_parent(m: Members, d: [u8]) -> bool fails { norma.core.Fault } {
+    let .Some(p) = m.take(d, "direction") else { return true }
+    match p.text(d)? { "to_parent" => true, "from_parent" => false, _ => fail wrong(.BadRequest, p.path, "expected \"to_parent\" or \"from_parent\"") }
+}
+
+priv fn change_name(k: norma.core.ChangeKind) -> str { match k { .Created => "created", .Changed => "changed", .Deleted => "deleted" } }
+
+priv fn put_counts(mut w: std.json.Writer, name: str, all: [norma.core.ChangeKind]) {
+    w.key(name)
+    w.begin_object()
+    for k in [norma.core.ChangeKind.Created, .Changed, .Deleted] {
+        let n: u64 = 0
+        for x in all { if x == k { n += 1 } }
+        w.field_u64(change_name(k), n)
+    }
+    w.end_object()
+}
+
+priv fn put_versions(mut w: std.json.Writer, r: norma.core.Review) {
+    w.field_u64("source_version", r.source_version.n)
+    w.field_u64("target_version", r.target_version.n)
+}
+
+priv fn put_side(mut w: std.json.Writer, name: str, r: Option<norma.core.Record>) {
+    w.key(name)
+    match r { .Some(x) => put_record(mut w, x, norma.query.Include {}), .None => w.null() }
+}
+
+priv fn put_strings(mut w: std.json.Writer, name: str, all: [str]) {
+    w.key(name)
+    w.begin_array()
+    for x in all { w.str(x) }
+    w.end_array()
+}
+
+priv fn read_changes(p: Option<Place>, d: [u8]) -> Vec<norma.core.ChangeKind> fails { norma.core.Fault } {
+    let out: Vec<norma.core.ChangeKind> = []
+    let .Some(at) = p else { return out }
+    for x in at.items(d, 3)? {
+        out.push(match x.text(d)? { "created" => .Created, "changed" => .Changed, "deleted" => .Deleted, _ => fail wrong(.BadRequest, x.path, "expected \"created\", \"changed\" or \"deleted\"") })
+    }
+    out
+}
+
+priv fn read_bound(p: Option<Place>, d: [u8]) -> Option<f64> fails { norma.core.Fault } { match p { .Some(x) => .Some(x.number(d)?), .None => .None } }
+
+fn read_wanted(m: Members, d: [u8]) -> norma.query.Wanted fails { norma.core.Fault } {
+    let x = norma.query.Wanted {
+        types: texts(m.take(d, "types"), d, 100)?, changes: read_changes(m.take(d, "changes"), d)?, only_conflicts: flag(m, d, "only_conflicts", false)?,
+        min_confidence: read_bound(m.take(d, "min_confidence"), d)?, max_confidence: read_bound(m.take(d, "max_confidence"), d)?,
+    }
+    if m.take(d, "kinds") is .Some(p) { x.kinds = read_kinds(.Some(p), d)? }
+    if m.take(d, "seed") is .Some(p) { x.seed = p.count(d)? }
+    if m.take(d, "sample") is .Some(p) {
+        let n = p.count(d)?
+        if n < 1 || n > 1000 { fail wrong(.LimitExceeded, p.path, "1 to 1,000") }
+        x.sample = .Some(n)
+    }
+    x
+}
+
+/// One page of a diff. `from` is a position among the changes that match.
+fn diff_json(x: norma.query.Reviewed, wanted: norma.query.Wanted, from: u64, limit: u64) -> str {
+    let r = x.review
+    let picked = wanted.pick(r)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_versions(mut w, r)
+    let kinds: Vec<norma.core.ChangeKind> = [r.changes[i].change for i in picked]
+    put_counts(mut w, "counts", kinds)
+    let conflicts: u64 = 0
+    for i in picked { if !r.changes[i].conflicts.is_empty() { conflicts += 1 } }
+    w.field_u64("conflicts", conflicts)
+    put_strings(mut w, "schema_conflicts", r.schema_conflicts)
+    w.key("changes")
+    w.begin_array()
+    let end = std.num.min(picked.len(), from + limit)
+    for k in std.num.min(from, end)..end {
+        let c = r.changes[picked[k]]
+        w.begin_object()
+        w.field_str("id", c.id.text())
+        w.field_str("change", change_name(c.change))
+        put_side(mut w, "base", c.base)
+        put_side(mut w, "source", c.source)
+        put_side(mut w, "target", c.target)
+        put_strings(mut w, "fields", c.fields)
+        put_strings(mut w, "conflicts", c.conflicts)
+        w.field_bool("widens_access", x.widens[picked[k]])
+        w.end_object()
+    }
+    w.end_array()
+    put_next(mut w, if end < picked.len() { .Some(cursor_text(norma.core.Seq { n: r.source_version.n }, [r.target_version.n, end])) } else { .None })
+    w.end_object()
+    w.finish()
+}
+
+/// Counts by type, kind, change and band of confidence.
+fn summary_json(x: norma.query.Reviewed) -> str {
+    let r = x.review
+    let at: Map<str, u64> = Map.new()
+    // A change that stands for its group, how many there are, and how many of them conflict.
+    let groups: Vec<(str, u64, u64, u64)> = []
+    for i in 0..r.changes.len() {
+        let c = r.changes[i]
+        let (type_name, kind) = norma.query.subject_type(c)
+        let band: u64 = match norma.query.source_confidence(c) { .Some(f) => norma.query.band_of(f) + 1, .None => 0 }
+        let order: u64 = match kind { "entity" => 0, "passage" => 1, _ => 2 }
+        let key = "$order $type_name ${change_name(c.change)} ${10 + band}"
+        let bad: u64 = if c.conflicts.is_empty() { 0 } else { 1 }
+        match at.get_cloned(key) {
+            .Some(g) => { groups[g].2 += 1; groups[g].3 += bad },
+            .None => { at.insert(key.clone(), groups.len()); groups.push((key, i, 1, bad)) },
+        }
+    }
+    groups.sort_by { a, b => a.0.cmp(b.0) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_versions(mut w, r)
+    w.key("groups")
+    w.begin_array()
+    for g in groups {
+        let c = r.changes[g.1]
+        let (type_name, kind) = norma.query.subject_type(c)
+        w.begin_object()
+        w.field_str("type", type_name)
+        w.field_str("kind", kind)
+        w.field_str("change", change_name(c.change))
+        match norma.query.source_confidence(c) { .Some(f) => w.field_f64("confidence", norma.query.band_of(f).to_f64() / 10.0), .None => w.field_null("confidence") }
+        w.field_u64("count", g.2)
+        w.field_u64("conflicts", g.3)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// A diff is read in pages, so each page says which versions it goes on from.
+priv fn same_versions(r: norma.core.Review, source: u64, target: u64) -> bool { r.source_version.n == source && r.target_version.n == target }
+
+/// `409 version_changed` with the versions as they are now.
+priv fn changed_since(r: norma.core.Review) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_versions(mut w, r)
+    w.end_object()
+    fault_with(norma.core.Fault.of(.VersionChanged, "One of the two branches has changed. Review them again."), w.finish())
+}
+
+priv const DIFF_FIELDS: [str; 12] = ["min_seq", "direction", "types", "kinds", "changes", "only_conflicts", "min_confidence", "max_confidence", "sample", "seed", "limit", "cursor"]
+
+fn diff(ns: str, c: Caller, branch: str, d: [u8]) -> http.Response
+    needs {
+        norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex,
+        norma.core.Timer, std.tasks.Tasks,
+    }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, DIFF_FIELDS)?
+    let wanted = read_wanted(m, d)?
+    let limit = small(m, d, "limit", 100)?.to_u64()
+    if limit < 1 || limit > 1000 { fail wrong(.LimitExceeded, "limit", "1 to 1,000") }
+    let from: Option<(u64, u64, u64)> = .None
+    if m.take(d, "cursor") is .Some(p) { let (source, n) = read_cursor(p.text(d)?, 2)?; from = .Some((source.n, n[0], n[1])) }
+    let x = reviewed(ns, c, branch, to_parent(m, d)?, [], norma.query.ReadAt { min_seq: seq(m.take(d, "min_seq"), d)? })?
+    let out: http.Response = Shared.with(x) { x =>
+        match from {
+            .Some(at) => if same_versions(x.review, at.0, at.1) { text_json(200, diff_json(x, wanted, at.2, limit)) } else { changed_since(x.review) },
+            .None => text_json(200, diff_json(x, wanted, 0, limit)),
+        }
+    }
+    Shared.release(move x)
+    out
+}
+
+fn diff_summary(ns: str, c: Caller, branch: str, d: [u8]) -> http.Response
+    needs {
+        norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex,
+        norma.core.Timer, std.tasks.Tasks,
+    }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, ["min_seq", "direction"])?
+    let x = reviewed(ns, c, branch, to_parent(m, d)?, [], norma.query.ReadAt { min_seq: seq(m.take(d, "min_seq"), d)? })?
+    let body: str = Shared.with(x) { x => summary_json(x) }
+    Shared.release(move x)
+    text_json(200, body)
+}
+
+/// Reads the value of one field by its name in a diff, such as `properties.city` or `text`, with the reader of patches.
+priv fn read_choice(field: str, value: Place, d: [u8]) -> norma.core.Field fails { norma.core.Fault } {
+    let cut: Option<u64> = .None
+    for start in ["properties.", "vectors.", "sparse.", "tokens."] { if field.starts_with(start) { cut = .Some(start.len()) } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let raw = value.raw(d)?
+    let ok = try {
+        match cut {
+            .Some(n) => { w.key(field[..n - 1]); w.begin_object(); w.field_raw(field[n..], raw)?; w.end_object() },
+            .None => w.field_raw(field, raw)?,
+        }
+        true
+    } catch { _ => false }
+    if !ok { fail wrong(.BadJson, value.path, "not valid JSON") }
+    w.end_object()
+    let text = w.finish()
+    let bytes = std.bytes.of_str(text)
+    let got: Result<Vec<norma.core.Field>, norma.core.Fault> = try read_set(place(bytes)?, bytes)
+    match move got {
+        .Ok(all) => if all.len() == 1 { all[0].clone() } else { fail wrong(.BadRequest, value.path, "expected a value for this field") },
+        .Err(f) => fail wrong(f.code, value.path, f.message),
+    }
+}
+
+/// `@schema/<path>` stands for a setting of the schema.
+priv fn read_settled_id(p: Place, d: [u8]) -> norma.core.PublicId fails { norma.core.Fault } {
+    let text = p.text(d)?
+    let start = "@schema/"
+    if text.starts_with(start) && text.len() > start.len() { norma.core.schema_choice(text[start.len()..].clone()) } else { p.id(d)? }
+}
+
+fn read_settled(p: Option<Place>, d: [u8]) -> Vec<norma.core.Settled> fails { norma.core.Fault } {
+    let out: Vec<norma.core.Settled> = []
+    let .Some(all) = p else { return out }
+    for x in all.items(d, 10_000)? {
+        let m = x.members(d, ["id", "field", "take", "value"])?
+        let field: str = match m.take(d, "field") { .Some(f) => f.text(d)?, .None => "" }
+        let how = m.must(d, "take")?
+        let take: norma.core.Take = match how.text(d)? {
+            "source" => .Source,
+            "target" => .Target,
+            "value" => {
+                if field.is_empty() || field.starts_with("@") { fail wrong(.BadRequest, how.path, "a value needs the name of its field") }
+                .Value(read_choice(field, m.must(d, "value")?, d)?)
+            },
+            _ => fail wrong(.BadRequest, how.path, "expected \"source\", \"target\" or \"value\""),
+        }
+        if !(take is .Value(_)) { if m.take(d, "value") is .Some(v) { fail wrong(.BadRequest, v.path, "only with \"take\": \"value\"") } }
+        out.push(norma.core.Settled { id: read_settled_id(m.must(d, "id")?, d)?, field, take })
+    }
+    out
+}
+
+priv fn put_unresolved(mut w: std.json.Writer, r: norma.core.Review) {
+    w.begin_array()
+    for c in r.changes { for f in c.conflicts { w.begin_object(); w.field_str("id", c.id.text()); w.field_str("field", f); w.end_object() } }
+    for path in r.schema_conflicts { w.begin_object(); w.field_str("id", norma.core.schema_choice(path).text()); w.field_str("field", ""); w.end_object() }
+    w.end_array()
+}
+
+priv fn is_settled(r: norma.core.Review) -> bool { r.schema_conflicts.is_empty() && !(r.changes.any { c => !c.conflicts.is_empty() }) }
+
+fn check_json(r: norma.core.Review) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_versions(mut w, r)
+    let kinds: Vec<norma.core.ChangeKind> = [c.change for c in r.changes]
+    put_counts(mut w, "counts", kinds)
+    w.key("unresolved")
+    put_unresolved(mut w, r)
+    w.key("violations")
+    put_violations(mut w, r.violations)
+    w.field_bool("can_merge", is_settled(r) && r.violations.is_empty())
+    w.end_object()
+    w.finish()
+}
+
+fn merge_check(ns: str, c: Caller, branch: str, d: [u8]) -> http.Response
+    needs {
+        norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex,
+        norma.core.Timer, std.tasks.Tasks,
+    }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, ["min_seq", "direction", "source_version", "target_version", "resolutions", "message"])?
+    let (source, target) = (m.must(d, "source_version")?.count(d)?, m.must(d, "target_version")?.count(d)?)
+    let settled = read_settled(m.take(d, "resolutions"), d)?
+    let x = reviewed(ns, c, branch, to_parent(m, d)?, settled, norma.query.ReadAt { min_seq: seq(m.take(d, "min_seq"), d)? })?
+    let out: http.Response = Shared.with(x) { x => if same_versions(x.review, source, target) { text_json(200, check_json(x.review)) } else { changed_since(x.review) } }
+    Shared.release(move x)
+    out
+}
+
+/// Why this review can't be merged, if so.
+priv fn refusal(r: norma.core.Review, source: u64, target: u64) -> Option<http.Response> {
+    if !same_versions(r, source, target) { return .Some(changed_since(r)) }
+    if !is_settled(r) {
+        let w = std.json.Writer.new()
+        put_unresolved(mut w, r)
+        return .Some(fault_with(norma.core.Fault.of(.MergeConflict, "Both branches changed the same fields. Decide each one."), w.finish()))
+    }
+    if r.violations.is_empty() { return .None }
+    .Some(fault_response(norma.core.Fault { violations: r.violations.clone(), ..norma.core.Fault.of(.RuleViolation, "The merged records would break rules of the ontology.") }))
+}
+
+fn merge(ns: str, c: Caller, branch: str, d: [u8]) -> http.Response
+    needs {
+        norma.core.Writer, norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex,
+        norma.core.Timer, std.tasks.Tasks,
+    }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, ["request_id", "direction", "source_version", "target_version", "resolutions", "message"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let (source, target) = (m.must(d, "source_version")?.count(d)?, m.must(d, "target_version")?.count(d)?)
+    let up = to_parent(m, d)?
+    let settled = read_settled(m.take(d, "resolutions"), d)?
+    let message: str = match m.take(d, "message") { .Some(p) => p.text(d)?, .None => "" }
+    if message.len() > 1000 { fail wrong(.LimitExceeded, "message", "at most 1,000 bytes") }
+    let counts: Vec<norma.core.ChangeKind> = []
+    // A repeated request was checked the first time, and its versions have moved on since.
+    let again = norma.core.Writer.request_seq(ns, request)? is .Some(_)
+    if !again {
+        let x = reviewed(ns, c, branch, up, settled, norma.query.ReadAt { latest: true })?
+        let (no, all): (Option<http.Response>, Vec<norma.core.ChangeKind>) = Shared.with(x) { x => (refusal(x.review, source, target), [y.change for y in x.review.changes]) }
+        Shared.release(move x)
+        if no is .Some(r) { return r }
+        counts = all
+    }
+    // The writer checks the versions again, so nothing but what was reviewed can land.
+    let r = command(ns, c, request, .Merge {
+        branch: branch.clone(), to_parent: up, source_version: norma.core.ContentVersion { n: source }, target_version: norma.core.ContentVersion { n: target }, settled, message,
+    })?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_done(mut w, request, r)
+    if r.replayed { w.field_null("applied") } else { put_counts(mut w, "applied", counts) }
+    w.end_object()
+    json(200, move w)
+}

@@ -32,7 +32,7 @@ pub const VERSION: str = "0.1.0"
 /// What a route needs. `None` stands for a route that any key may use.
 priv struct Route { method: http.Method, path: str, needs: Option<Right> }
 
-priv const ROUTES: [Route; 27] = [
+priv const ROUTES: [Route; 48] = [
     Route { method: .Get, path: "/v1/me", needs: .None },
     Route { method: .Post, path: "/v1/callers", needs: .None },
     Route { method: .Get, path: "/v1/ns", needs: .Some(.Read) },
@@ -57,13 +57,34 @@ priv const ROUTES: [Route; 27] = [
     Route { method: .Delete, path: "/v1/ns/{ns}/snapshots/{name}", needs: .Some(.Snapshot) },
     Route { method: .Get, path: "/v1/ns/{ns}/ontology", needs: .Some(.Read) },
     Route { method: .Put, path: "/v1/ns/{ns}/ontology", needs: .Some(.Ontology) },
+    Route { method: .Post, path: "/v1/ns/{ns}/exports", needs: .Some(.Read) },
+    Route { method: .Get, path: "/v1/ns/{ns}/exports/{name}", needs: .Some(.Read) },
+    Route { method: .Delete, path: "/v1/ns/{ns}/exports/{name}", needs: .Some(.Snapshot) },
+    Route { method: .Post, path: "/v1/ns/{ns}/branches/{name}/diff", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/branches/{name}/diff/summary", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/branches/{name}/merge/check", needs: .Some(.Merge) },
+    Route { method: .Post, path: "/v1/ns/{ns}/branches/{name}/merge", needs: .Some(.Merge) },
+    Route { method: .Get, path: "/v1/ns/{ns}/acls", needs: .Some(.Permissions) },
+    Route { method: .Get, path: "/v1/ns/{ns}/acls/{name}", needs: .Some(.Permissions) },
+    Route { method: .Put, path: "/v1/ns/{ns}/acls/{name}", needs: .Some(.Permissions) },
+    Route { method: .Post, path: "/v1/ns/{ns}/acls/batch", needs: .Some(.Permissions) },
+    Route { method: .Get, path: "/v1/ns/{ns}/restrictions", needs: .Some(.Permissions) },
+    Route { method: .Post, path: "/v1/ns/{ns}/restrictions", needs: .Some(.Permissions) },
+    Route { method: .Get, path: "/v1/ns/{ns}/purges", needs: .Some(.Purge) },
+    Route { method: .Post, path: "/v1/ns/{ns}/purges", needs: .Some(.Purge) },
+    Route { method: .Get, path: "/v1/ns/{ns}/purges/{name}", needs: .Some(.Purge) },
+    Route { method: .Post, path: "/v1/nodes/{node}/declare-destroyed", needs: .Some(.DeclareDestroyed) },
+    Route { method: .Get, path: "/v1/ns/{ns}/usage", needs: .Some(.Admin) },
+    Route { method: .Get, path: "/v1/ns/{ns}/status", needs: .Some(.Admin) },
+    Route { method: .Get, path: "/v1/ns/{ns}/lost-writes", needs: .Some(.Admin) },
+    Route { method: .Post, path: "/v1/ns/{ns}/lost-writes", needs: .Some(.Admin) },
     Route { method: .Get, path: "/v1/health", needs: .None },
     Route { method: .Get, path: "/v1/ready", needs: .None },
     Route { method: .Get, path: "/v1/version", needs: .None },
 ]
 
 /// Routes from here on need no key and are answered at once, so they work while every worker is busy.
-priv const OPEN_FROM: u64 = 24
+priv const OPEN_FROM: u64 = 45
 priv const UI: u32 = 100
 priv const UI_FILE: u32 = 101
 priv const UI_BARE: u32 = 102
@@ -141,7 +162,7 @@ priv fn check_type(req: http.Request, wanted: str) fails { norma.core.Fault } {
 
 priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Response
     needs {
-        Callers, norma.query.Snapshots, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
+        Callers, Meter, norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Caretaker, norma.core.Blocks, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
         norma.core.VectorIndex, norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks,
     }
     fails { norma.core.Fault }
@@ -149,6 +170,7 @@ priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Respons
     let (c, may_name) = caller_of(config, req)?
     if ROUTES[route].needs is .Some(r) { c.needs(r)? }
     let ns = req.param(0) ?? ""
+    let name = req.param(1) ?? ""
     let path = ROUTES[route].path.clone()
     if path.starts_with("/v1/ns/") {
         if !norma.core.is_name(ns) { fail wrong(.BadRequest, "ns", "Not a valid name.") }
@@ -159,6 +181,7 @@ priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Respons
     let method = http.method_name(ROUTES[route].method)
     if method == "POST" || method == "PUT" || method == "PATCH" { check_type(req, if path == "/v1/ns/{ns}/import" { "application/x-ndjson" } else { "application/json" })? }
     let now = norma.query.ReadAt {}
+    if path.starts_with("/v1/ns/") { Meter.note(ns, if ROUTES[route].needs is .Some(r) { r != .Read } else { false }) }
     match "$method $path" {
         "GET /v1/me" => me(c),
         "POST /v1/callers" => register_caller(c, may_name, d)?,
@@ -174,16 +197,37 @@ priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Respons
         "POST /v1/ns/{ns}/count" => count(ns, c, d)?,
         "POST /v1/ns/{ns}/write" => write(ns, d)?,
         "POST /v1/ns/{ns}/import" => import_lines(ns, query, d)?,
-        "GET /v1/ns/{ns}/requests/{name}" => request_state(ns, req.param(1) ?? "")?,
+        "GET /v1/ns/{ns}/requests/{name}" => request_state(ns, name)?,
         "GET /v1/ns/{ns}/branches" => text_json(200, on_root(ns, now) { r => .Ok(branches_json(r)) }?),
         "POST /v1/ns/{ns}/branches" => create_branch(ns, c, d)?,
-        "GET /v1/ns/{ns}/branches/{name}" => { let name = req.param(1) ?? ""; text_json(200, on_root(ns, now) { r => try branch_json(r, name) }?) },
-        "DELETE /v1/ns/{ns}/branches/{name}" => drop_named(ns, c, query, .DropBranch { name: req.param(1) ?? "" })?,
+        "GET /v1/ns/{ns}/branches/{name}" => { text_json(200, on_root(ns, now) { r => try branch_json(r, name) }?) },
+        "DELETE /v1/ns/{ns}/branches/{name}" => drop_named(ns, c, query, .DropBranch { name: name })?,
         "GET /v1/ns/{ns}/snapshots" => { let wall = norma.core.Timer.wall_ns(); text_json(200, on_root(ns, now) { r => .Ok(snapshots_json(r, wall)) }?) },
         "POST /v1/ns/{ns}/snapshots" => create_snapshot(ns, c, d)?,
-        "DELETE /v1/ns/{ns}/snapshots/{name}" => drop_named(ns, c, query, .Release { name: req.param(1) ?? "" })?,
+        "DELETE /v1/ns/{ns}/snapshots/{name}" => drop_named(ns, c, query, .Release { name: name })?,
         "GET /v1/ns/{ns}/ontology" => ontology(ns, query)?,
         "PUT /v1/ns/{ns}/ontology" => set_ontology(ns, c, d)?,
+        "POST /v1/ns/{ns}/exports" => start_export(ns, c, d)?,
+        "GET /v1/ns/{ns}/exports/{name}" => export_page(ns, c, name, query)?,
+        "DELETE /v1/ns/{ns}/exports/{name}" => drop_export(ns, c, name, query)?,
+        "POST /v1/ns/{ns}/branches/{name}/diff" => diff(ns, c, name, d)?,
+        "POST /v1/ns/{ns}/branches/{name}/diff/summary" => diff_summary(ns, c, name, d)?,
+        "POST /v1/ns/{ns}/branches/{name}/merge/check" => merge_check(ns, c, name, d)?,
+        "POST /v1/ns/{ns}/branches/{name}/merge" => merge(ns, c, name, d)?,
+        "GET /v1/ns/{ns}/acls" => acl_list(ns, query)?,
+        "GET /v1/ns/{ns}/acls/{name}" => acl_one(ns, name)?,
+        "PUT /v1/ns/{ns}/acls/{name}" => put_acl_rule(ns, c, name, d)?,
+        "POST /v1/ns/{ns}/acls/batch" => acl_batch(ns, c, d)?,
+        "GET /v1/ns/{ns}/restrictions" => restrictions(ns, query)?,
+        "POST /v1/ns/{ns}/restrictions" => restrict(ns, c, d)?,
+        "GET /v1/ns/{ns}/purges" => purge_list(ns)?,
+        "POST /v1/ns/{ns}/purges" => purge(ns, c, d)?,
+        "GET /v1/ns/{ns}/purges/{name}" => purge_one(ns, name)?,
+        "POST /v1/nodes/{node}/declare-destroyed" => declare_destroyed(c, ns, d)?,
+        "GET /v1/ns/{ns}/usage" => usage(ns)?,
+        "GET /v1/ns/{ns}/status" => status(ns)?,
+        "GET /v1/ns/{ns}/lost-writes" => lost_writes(ns)?,
+        "POST /v1/ns/{ns}/lost-writes" => settle_lost(ns, c, d)?,
         _ => fail norma.core.Fault.of(.NoRoute, "There is nothing at this address."),
     }
 }
@@ -191,7 +235,7 @@ priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Respons
 /// What runs on a worker: everything that may wait for storage.
 priv layer Work(move config: ApiConfig): http.WorkerHandler
     needs {
-        Callers, norma.query.Snapshots, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
+        Callers, Meter, norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Caretaker, norma.core.Blocks, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
         norma.core.VectorIndex, norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks,
     }
 {
@@ -236,7 +280,7 @@ pub fn ApiConfig.check(c: ApiConfig) -> u32 fails { ServeError } {
 pub fn serve(move config: ApiConfig, signals: std.sys.SignalWatcher)
     needs {
         norma.core.Writer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.VectorIndex,
-        norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        norma.core.Permissions, norma.core.Reviews, norma.core.Caretaker, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { ServeError }
 {
@@ -254,7 +298,7 @@ fn bind(config: ApiConfig) -> (http.BoundServer, http.ServerHandle) needs { std.
 fn run(move config: ApiConfig, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher)
     needs {
         norma.core.Writer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.VectorIndex,
-        norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        norma.core.Permissions, norma.core.Reviews, norma.core.Caretaker, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { ServeError }
 {
@@ -263,7 +307,8 @@ fn run(move config: ApiConfig, move server: http.BoundServer, handle: http.Serve
     defer http.WorkerPool.release(move pool)
     let done = std.sync.Atomic.new<bool>(false)
     let ended = false
-    provide { norma.query.Snapshots.Live(norma.query.LeaseRules {}), Callers.Live } {
+    let started = norma.core.Timer.wall_ns()
+    provide { norma.query.Snapshots.Live(norma.query.LeaseRules {}), Callers.Live, Meter.Live(started), norma.query.ReviewShelf.Live } {
         provide { http.SseHub.None, Work(config.clone()) } {
             scope {
                 let lane = fork { pool.run() }

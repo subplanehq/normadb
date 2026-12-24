@@ -211,6 +211,40 @@ priv fn can_unset(name: str) -> bool {
     false
 }
 
+/// The `set` object of a patch: new values by field.
+priv fn read_set(at: Place, d: [u8]) -> Vec<norma.core.Field> fails { norma.core.Fault } {
+    let set: Vec<norma.core.Field> = []
+    let s = at.members(d, SET)?
+    if s.take(d, "properties") is .Some(x) {
+        for (name, v) in x.entries(d, 256)? {
+            if v.kind(d) != .Null { set.push(.Property(norma.core.Property { name: name.clone(), value: read_value(v, d)? })) }
+        }
+    }
+    if s.take(d, "aliases") is .Some(x) { set.push(.Aliases(read_aliases(x, d)?)) }
+    if s.take(d, "text") is .Some(x) { set.push(.Text(read_body_text(x, d)?)) }
+    if s.take(d, "document") is .Some(x) { set.push(.Document(x.node(d)?)) }
+    if s.take(d, "position") is .Some(x) { set.push(.Position(read_position(x, d)?)) }
+    if s.take(d, "mentions") is .Some(x) { set.push(.Mentions(x.nodes(d, 10_000)?)) }
+    if s.take(d, "source") is .Some(x) { set.push(.Source(read_source(x, d)?)) }
+    if s.take(d, "confidence") is .Some(x) { set.push(.Confidence(read_confidence(x, d)?)) }
+    if s.take(d, "valid_from") is .Some(x) { set.push(.ValidFrom(x.time(d)?)) }
+    if s.take(d, "valid_to") is .Some(x) { set.push(.ValidTo(x.time(d)?)) }
+    if s.take(d, "acl") is .Some(x) { set.push(.Acl(x.name(d)?)) }
+    if s.take(d, "vectors") is .Some(x) { for v in read_dense_all(x, d)? { set.push(.Vector(v.clone())) } }
+    if s.take(d, "sparse") is .Some(x) { for v in read_sparse_all(x, d)? { set.push(.Sparse(v.clone())) } }
+    if s.take(d, "tokens") is .Some(x) { for v in read_tokens_all(x, d)? { set.push(.Tokens(v.clone())) } }
+    set
+}
+
+priv const SET: [str; 14] = ["properties", "aliases", "text", "document", "position", "mentions", "source", "confidence", "valid_from", "valid_to", "acl", "vectors", "sparse", "tokens"]
+
+priv fn null_properties(at: Place, d: [u8]) -> Vec<str> fails { norma.core.Fault } {
+    let .Some(x) = at.members(d, SET)?.take(d, "properties") else { return [] }
+    let out: Vec<str> = []
+    for (name, v) in x.entries(d, 256)? { if v.kind(d) == .Null { out.push(name.clone()) } }
+    out
+}
+
 priv fn read_patch(m: Members, d: [u8]) -> norma.core.Operation fails { norma.core.Fault } {
     m.only(["op", "id", "set", "unset"])?
     let set: Vec<norma.core.Field> = []
@@ -223,26 +257,9 @@ priv fn read_patch(m: Members, d: [u8]) -> norma.core.Operation fails { norma.co
         }
     }
     if m.take(d, "set") is .Some(at) {
-        let s = at.members(d, ["properties", "aliases", "text", "document", "position", "mentions", "source", "confidence", "valid_from", "valid_to", "acl", "vectors", "sparse", "tokens"])?
-        if s.take(d, "properties") is .Some(x) {
-            for (name, v) in x.entries(d, 256)? {
-                if v.kind(d) == .Null { unset.push("properties.$name") }
-                else { set.push(.Property(norma.core.Property { name: name.clone(), value: read_value(v, d)? })) }
-            }
-        }
-        if s.take(d, "aliases") is .Some(x) { set.push(.Aliases(read_aliases(x, d)?)) }
-        if s.take(d, "text") is .Some(x) { set.push(.Text(read_body_text(x, d)?)) }
-        if s.take(d, "document") is .Some(x) { set.push(.Document(x.node(d)?)) }
-        if s.take(d, "position") is .Some(x) { set.push(.Position(read_position(x, d)?)) }
-        if s.take(d, "mentions") is .Some(x) { set.push(.Mentions(x.nodes(d, 10_000)?)) }
-        if s.take(d, "source") is .Some(x) { set.push(.Source(read_source(x, d)?)) }
-        if s.take(d, "confidence") is .Some(x) { set.push(.Confidence(read_confidence(x, d)?)) }
-        if s.take(d, "valid_from") is .Some(x) { set.push(.ValidFrom(x.time(d)?)) }
-        if s.take(d, "valid_to") is .Some(x) { set.push(.ValidTo(x.time(d)?)) }
-        if s.take(d, "acl") is .Some(x) { set.push(.Acl(x.name(d)?)) }
-        if s.take(d, "vectors") is .Some(x) { for v in read_dense_all(x, d)? { set.push(.Vector(v.clone())) } }
-        if s.take(d, "sparse") is .Some(x) { for v in read_sparse_all(x, d)? { set.push(.Sparse(v.clone())) } }
-        if s.take(d, "tokens") is .Some(x) { for v in read_tokens_all(x, d)? { set.push(.Tokens(v.clone())) } }
+        set = read_set(at, d)?
+        // `null` removes a property.
+        for name in null_properties(at, d)? { unset.push("properties.$name") }
     }
     if set.len() == 0 && unset.len() == 0 { fail wrong(.BadRequest, "set", "this patch changes nothing") }
     .Patch { id: m.must(d, "id")?.id(d)?, set, unset }

@@ -32,6 +32,9 @@ pub fn place(body: [u8]) -> Place fails { norma.core.Fault } {
 
 priv fn Place.cursor(p: Place, d: [u8]) -> std.json.Cursor from { d } { std.json.Cursor.new(d[p.start..p.end]) }
 
+/// The value as it was sent.
+pub fn Place.raw(p: Place, d: [u8]) -> str fails { norma.core.Fault } { try { std.text.from_utf8_slice(d[p.start..p.end])?.clone() } catch { _ => fail wrong(.BadJson, p.path, "not valid UTF-8") } }
+
 priv fn join(path: str, name: str) -> str { if path.is_empty() { name.clone() } else { "$path.$name" } }
 
 priv fn expected(p: Place, what: str) -> norma.core.Fault { wrong(.BadRequest, p.path, "expected $what") }

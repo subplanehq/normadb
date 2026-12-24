@@ -128,6 +128,8 @@ priv fn begin_selection(s: Snapshot, groups: Option<Vec<str>>, x: Selection, dea
 pub struct RecordPage {
     pub snapshot: SnapshotRef
     pub records: Vec<norma.core.Record>
+    /// The number of each of these records.
+    pub numbers: Vec<norma.core.RecNo>
     /// Where the next page starts, or `None` at the end.
     pub next: Option<norma.core.RecNo>
 }
@@ -151,8 +153,9 @@ priv fn list_page(s: Snapshot, q: Query, after: Option<norma.core.RecNo>, limit:
     for r in records { match r { .Some(x) => ids.push(x.id.clone()), .None => fail norma.core.Fault.of(.DamagedObject, "stored data is damaged") } }
     let ends = told(try ends_seen(s, q.unfiltered(), ids))?
     let out: Vec<norma.core.Record> = []
-    for i in 0..records.len() { if ends[i] { if records[i] is .Some(x) { out.push(x.clone()) } } }
-    RecordPage { snapshot: s.reference(), records: out, next: if more { .Some(found[found.len() - 1].no()) } else { .None } }
+    let numbers: Vec<norma.core.RecNo> = []
+    for i in 0..records.len() { if ends[i] { if records[i] is .Some(x) { out.push(x.clone()); numbers.push(found[i].no()) } } }
+    RecordPage { snapshot: s.reference(), records: out, numbers, next: if more { .Some(found[found.len() - 1].no()) } else { .None } }
 }
 
 pub struct Counted { pub snapshot: SnapshotRef, pub count: u64, pub groups: Vec<(norma.core.Value, u64)> }
