@@ -31,6 +31,7 @@ pub fn Node.seal(mut n: Node) -> bool needs { Ports } {
                 load.landing = match p.landing { .Some(l) => .Some(Landing { branch: l.branch, rows: l.rows.clone(), next_record: l.next_record }), .None => .None }
                 load.command = .Some(n.commands[0].clone())
             },
+            .Ok(.Wait) => return false,
             .Ok(.FoldFirst(b)) => {
                 if !n.root.tail.any({ t => t.branch == b }) {
                     drop_command(mut n, norma.core.Fault.of(.Internal, "the plan waits for a fold that is done"))
@@ -43,14 +44,13 @@ pub fn Node.seal(mut n: Node) -> bool needs { Ports } {
                 return false
             },
         }
-        // Writes from an old log may have been queued by the plan.
-        if !n.queue.is_empty() { return false }
     }
     // A command changes the root alone, so that nothing else can make its plan stale.
     if load.command is .None {
         if !waited && n.queue.is_empty() { return false }
         load.job = norma.core.Jobs.ready(n.ns)
         load.change = norma.core.Upkeep.ready(n.ns)
+        if load.change is .None { load.change = close_empty(mut n, now) }
         load.items = fitting(n)
         if load.job is .None && load.change is .None && load.items == 0 { return false }
     }
@@ -354,6 +354,7 @@ pub fn Node.settle(mut n: Node, outcome: Settled) needs { Ports } {
 priv fn landed(mut n: Node, etag: str, proven: i64) needs { Ports } {
     let f = n.flight.remove(0) ?? return
     let seq = f.next.seq
+    forget_closed(n.ns, n.root, f.next)
     n.root = f.next.clone()
     n.stored = f.stored.clone()
     n.etag = etag.clone()
@@ -404,16 +405,17 @@ priv fn landed(mut n: Node, etag: str, proven: i64) needs { Ports } {
 priv fn tidy_log(mut n: Node, settled: u64) needs { Ports } {
     let newest = norma.core.Seq { n: 0 }
     for p in n.root.purges { if p.seq.n > newest.n { newest = p.seq } }
+    let erase = UploadBook.erased(n.ns).n < newest.n
+    let clean = !erase || clean_reports(n)
     if n.log.is_empty() {
-        UploadBook.log_erased(n.ns, n.root.seq)
+        if clean { UploadBook.log_erased(n.ns, n.root.seq) }
         return
     }
     n.log[0].settle(settled)
-    let erase = UploadBook.erased(n.ns).n < newest.n
     if !erase && !n.log[0].wants_rewrite() { return }
     // Writes from before the purge were all committed before it, so none of them is kept.
     let keep = unsettled(n)
-    if (try n.log[0].rewrite(keep)) is .Ok(_) && n.log[0].is_alone() { UploadBook.log_erased(n.ns, n.root.seq) }
+    if (try n.log[0].rewrite(keep)) is .Ok(_) && n.log[0].is_alone() && clean { UploadBook.log_erased(n.ns, n.root.seq) }
 }
 
 /// This node isn't the writer any more. Nobody is told that a write failed if it may have landed.

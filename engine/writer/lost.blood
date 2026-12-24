@@ -1,0 +1,197 @@
+/// `fast` writes that a failover left on another machine's disk. That machine reports them when it is
+/// back, and an operator imports or discards them (section 5).
+namespace norma.writer
+
+/// The report of one local log. The log is closed in the root once it is dealt with.
+pub fn lost_key(ns: str, log: norma.core.OpenLog) -> str { "$ns/lost/${log.node}/${log.epoch.n}" }
+
+@derive(Eq, Show, bind.Pack)
+pub struct Lost {
+    pub writes: Vec<norma.core.Write>
+    /// Part of the log couldn't be read, so more writes may be lost than are listed.
+    pub damaged: bool
+}
+
+/// An open log, and what its machine reported. `None` while the machine hasn't come back.
+pub struct Report { pub log: norma.core.OpenLog, pub lost: Option<Lost>, priv etag: str }
+
+/// Everything that an operator has to decide about.
+pub fn lost_reports(ns: str, root: norma.core.Root) -> Vec<Report> needs { norma.core.ObjectStore } fails { norma.core.Fault } {
+    [read_report(ns, l)? for l in root.open_logs]
+}
+
+priv fn read_report(ns: str, l: norma.core.OpenLog) -> Report needs { norma.core.ObjectStore } fails { norma.core.Fault } {
+    match (try norma.core.ObjectStore.get(lost_key(ns, l), .All)) {
+        .Ok(o) => {
+            let lost = (try norma.core.unpack<Lost>(o.body)).ok() ?? fail norma.core.Fault.of(.DamagedObject, "the report of lost writes is damaged")
+            Report { log: l.clone(), lost: .Some(lost), etag: o.etag.clone() }
+        },
+        .Err(.Missing) => Report { log: l.clone(), lost: .None, etag: "" },
+        .Err(_) => fail norma.core.Fault.of(.StorageUnavailable, "the storage doesn't answer"),
+    }
+}
+
+/// Leaves only these writes in a report. The condition keeps a late request from bringing others back.
+priv fn shrink_report(ns: str, r: Report, left: Vec<norma.core.Write>) needs { norma.core.ObjectStore } fails { norma.core.Fault } {
+    let damaged = r.lost is .Some(x) && x.damaged
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(Lost { writes: left.clone(), damaged }, mut b)
+    if (try norma.core.ObjectStore.put(lost_key(ns, r.log), b.view_of(), .Match { etag: r.etag.clone() })) is .Err(_) {
+        fail norma.core.Fault.of(.StorageUnavailable, "the report of lost writes can't be updated")
+    }
+}
+
+priv fn write_report(ns: str, l: norma.core.OpenLog, lost: Lost) needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(lost, mut b)
+    if !put_object(lost_key(ns, l), b.view_of(), TRIES) { fail norma.core.Fault.of(.StorageUnavailable, "the lost writes can't be reported") }
+}
+
+/// Whether a log is this writer's own past: nobody else wrote since. `node` changes with every other
+/// writer, and a node that comes back reports its log before it claims.
+priv fn is_own(root: norma.core.Root, node: str, r: Recovered) -> bool { root.node == node && r.epoch <= root.epoch.n }
+
+priv fn mark_log(ns: str, node: str) needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
+    if !put_object(norma.core.open_log_key(ns, node), [1], TRIES) { fail norma.core.Fault.of(.StorageUnavailable, "the storage doesn't answer") }
+}
+
+/// Reports every log in `folder` that another machine has overtaken. Run it when the process starts,
+/// because operators wait for it, and this machine may never write those namespaces again.
+pub fn report_old_logs(folder: str, node: str) needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs } {
+    for e in (try std.sys.Fs.list(folder)).ok() ?? [] {
+        let dir = std.path.join(folder, e.name)
+        let ns = e.name.clone()
+        // What fails here is tried again by the next start, and by a claim.
+        let found = (try recover_log(dir)).ok() ?? continue
+        let .Some(r) = found else { continue }
+        let at = (try read_root(ns)).ok() ?? continue
+        let root = (try norma.core.Root.decode(at.body)).ok() ?? continue
+        if is_own(root, node, r) { continue }
+        let _ = try report_lost(ns, Config { node: node.clone(), fast_dir: .Some(dir) }, r, root)
+    }
+}
+
+priv fn Report.writes(r: Report) -> Vec<norma.core.Write> { match r.lost { .Some(x) => x.writes.clone(), .None => [] } }
+
+/// Closes the logs whose machines had nothing to report.
+priv fn close_empty(mut n: Node, now: i64) -> Option<norma.core.Change> needs { norma.core.ObjectStore } {
+    if n.root.open_logs.is_empty() || now - n.looked < LOOK_NS { return .None }
+    n.looked = now
+    let edits: Vec<norma.core.Edit> = []
+    for r in (try lost_reports(n.ns, n.root)).ok() ?? [] {
+        if r.lost is .Some(x) { if x.writes.is_empty() && !x.damaged { edits.push(.CloseLog(r.log.clone())) } }
+    }
+    if edits.is_empty() { .None } else { .Some(norma.core.Change { edits, uploads: [] }) }
+}
+
+priv const LOOK_NS: i64 = 60_000_000_000
+
+/// Removes what belonged to logs that a landed root closed.
+priv fn forget_closed(ns: str, old: norma.core.Root, new: norma.core.Root) needs { norma.core.ObjectStore } {
+    for l in old.open_logs {
+        if new.open_logs.contains(l) { continue }
+        let _ = try norma.core.ObjectStore.delete(lost_key(ns, l))
+        let still = new.open_logs.any({ x => x.node == l.node }) || (new.node == l.node && new.uses_fast)
+        if !still { let _ = try norma.core.ObjectStore.delete(norma.core.open_log_key(ns, l.node)) }
+    }
+}
+
+/// The epoch in a report's key.
+priv fn report_epoch(key: str) -> u64 {
+    let last = ""
+    for part in key.split("/") { last = part.clone() }
+    (try std.num.parse_u64(last)).ok() ?? NEVER.to_u64()
+}
+
+/// Deletes reports of logs that are closed. A log that is opened after this root has at least its epoch,
+/// so a writer that was replaced without knowing it can't delete a new report. `false` if that didn't finish.
+priv fn sweep_reports(ns: str, root: norma.core.Root) -> bool needs { norma.core.ObjectStore } {
+    let open = [lost_key(ns, l) for l in root.open_logs]
+    let after: Option<str> = .Some("")
+    while after is .Some(from) {
+        let page = (try norma.core.ObjectStore.list("$ns/lost/", from, 1000)).ok() ?? return false
+        for o in page.items { if !open.contains(o.key) && report_epoch(o.key) < root.epoch.n { if (try norma.core.ObjectStore.delete(o.key)) is .Err(_) { return false } } }
+        after = page.next.clone()
+    }
+    true
+}
+
+/// Takes purged records out of all reports. `false` if that didn't finish.
+priv fn clean_reports(n: Node) -> bool needs { norma.core.ObjectStore, norma.core.Timer } {
+    if !sweep_reports(n.ns, n.root) { return false }
+    let tombs = (try load_tombs(n.ns, n.root)).ok() ?? return false
+    for r in (try lost_reports(n.ns, n.root)).ok() ?? return false {
+        let .Some(x) = r.lost else { continue }
+        let left = [w.clone() for w in x.writes if !names_purged(tombs, w)]
+        if left.len() == x.writes.len() { continue }
+        if (try shrink_report(n.ns, r, left)) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn names_purged(tombs: Vec<Tomb>, w: norma.core.Write) -> bool {
+    for t in tombs { for id in names_of(w) { if t.set.names(id) { return true } } }
+    false
+}
+
+/// Imports or discards what a node reported. Imported writes are committed first, under their own
+/// request IDs, and the log closes after that. What can't be imported stays in the report.
+priv fn plan_lost(mut n: Node, node: str, take: bool) -> Step needs { Ports } fails { norma.core.Fault } {
+    let logs = [l.clone() for l in n.root.open_logs if l.node == node]
+    if logs.is_empty() { fail norma.core.Fault.of(.NotFound, "$node has no lost writes") }
+    let edits: Vec<norma.core.Edit> = []
+    let all: Vec<Report> = []
+    for l in logs {
+        let r = read_report(n.ns, l)?
+        if r.lost is .None { fail norma.core.Fault.of(.NotReady, "$node hasn't come back to report its writes. If its disk is lost, declare it destroyed") }
+        edits.push(.CloseLog(l.clone()))
+        all.push(move r)
+    }
+    if !take { return alone(norma.core.Change { edits, uploads: [] }) }
+    if !n.commands[0].imported {
+        n.commands[0].imported = true
+        for r in all { for w in r.writes() {
+            if n.ids.find(w.request) is .Some(_) { continue }
+            if (try accept(mut n, .None, w)) is .Err(f) { if n.commands[0].refused == "" { n.commands[0].refused = f.message.clone() } }
+        } }
+        if !n.queue.is_empty() { return .Wait }
+    }
+    let count: u64 = 0
+    for r in all {
+        let before = r.writes()
+        let left = [w.clone() for w in before if n.ids.find(w.request) is .None]
+        count += left.len()
+        if left.len() < before.len() { shrink_report(n.ns, r, left)? }
+    }
+    if count > 0 {
+        fail norma.core.Fault.of(.RuleViolation, "$count of the lost writes can't be imported, and stay in the report. The first one: ${n.commands[0].refused}")
+    }
+    alone(norma.core.Change { edits, uploads: [] })
+}
+
+/// Leaves the writes of a log that others have overtaken where an operator can take or discard them,
+/// and then deletes the log (section 5). What is committed or purged isn't lost.
+pub fn report_lost(ns: str, config: Config, r: Recovered, root: norma.core.Root) needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs } fails { norma.core.Fault } {
+    // The takeover noted this log under the epoch it saw last. If the note is gone, an operator has
+    // already declared the log lost.
+    let noted: Option<norma.core.OpenLog> = .None
+    for l in root.open_logs { if l.node == config.node && l.epoch.n >= r.epoch && noted is .None { noted = .Some(l.clone()) } }
+    let known: Set<str> = Set.new()
+    for s in stored_fault(try fetch_rows<norma.core.SeenRequest>(ns, root.requests))? { let _ = known.insert(s.request.text.clone()) }
+    for t in root.tail {
+        let b = match t.data { .Inline(b) => b.clone(), .Stored(o) => stored_fault(try load_batch(ns, o))? }
+        for s in b.requests { let _ = known.insert(s.request.text.clone()) }
+    }
+    let tombs = load_tombs(ns, root)?
+    let lost = Lost { writes: [], damaged: r.damaged }
+    for x in r.writes {
+        let w = (try norma.core.unpack<norma.core.Write>(x.body)).ok() ?? continue
+        if known.contains(w.request.text) { continue }
+        if tombs.any({ t => names_of(w).any({ id => t.set.names(id) }) }) { continue }
+        lost.writes.push(w)
+    }
+    if noted is .Some(l) { write_report(ns, l, lost)? }
+    if config.fast_dir is .Some(dir) {
+        if (try delete_log(dir)) is .Err(_) { fail norma.core.Fault.of(.Internal, "the old log can't be deleted") }
+    }
+}

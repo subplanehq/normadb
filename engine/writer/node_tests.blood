@@ -8,7 +8,7 @@ bundle Bench = { Ports, norma.core.TimerControl }
 
 fn open_desk(schema: str) -> Desk needs { Bench } fails { norma.core.Fault } {
     let _ = create_namespace("ns", norma.core.RequestId { text: "create-the-namespace" }, norma.core.Settings.new(false), schema)?
-    Desk { n: claim("ns", Config { node: "a", fast_dir: .Some("/a") })?, tickets: 0, answers: Map.new() }
+    Desk { n: claim("ns", Config { node: "a", fast_dir: .Some("/a/ns") })?, tickets: 0, answers: Map.new() }
 }
 
 /// Commits everything that waits, and keeps the answers.
@@ -160,6 +160,65 @@ fn merged(message: str) -> norma.core.Command {
     .Merge { branch: "b", to_parent: true, source_version: norma.core.ContentVersion { n: 0 }, target_version: norma.core.ContentVersion { n: 0 }, settled: [], message: message.clone() }
 }
 
+fn Desk.write_fast(mut d: Desk, id: str, op: norma.core.Operation) -> bool needs { Bench } {
+    d.tickets += 1
+    d.n.submit(d.tickets, norma.core.Write { request: norma.core.RequestId { text: id.clone() }, digest: norma.core.Digest { hi: d.tickets, lo: 0 }, base: .None, branch: "main", mode: .Fast, operations: [op.clone()] })
+    d.n.sync()
+    d.n.take_replies().any({ r => r.answer is .Wrote(.Ok(x)) && x.seq is .None })
+}
+
+fn exists(key: str) -> bool needs { norma.core.ObjectStore } { (try norma.core.ObjectStore.head(key)) is .Ok(_) }
+
+fn check_lost_writes() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk(RULES)?
+    assert broken(d.write([.Put(bare(1))])) == ""
+    assert d.write_fast("fast-request-number-1", .Put(bare(2)))
+    assert d.write_fast("fast-request-number-2", .Create(bare(3)))
+    assert d.write_fast("fast-request-number-3", .Put(bare(4)))
+    assert exists("ns/n/a")
+    // Another machine takes over before any of them is uploaded.
+    let e = Desk { n: claim("ns", Config { node: "b", fast_dir: .Some("/b/ns") })?, tickets: 100, answers: Map.new() }
+    assert e.n.root.open_logs.len() == 1
+    assert broken(e.write([.Put(bare(3))])) == ""
+    assert reason(e.run(.LostWrites { node: "a", take: true })) == "Code.NotReady"
+    report_old_logs("/a", "a")
+    assert exists("ns/lost/a/1")
+    assert lost_reports("ns", e.n.root)?[0].lost is .Some(x) && x.writes.len() == 3
+    // Two of them still fit. The third would create a record that exists by now, so it stays.
+    assert reason(e.run(.LostWrites { node: "a", take: true })) == "Code.RuleViolation"
+    assert has(e, node_id(2))? && has(e, node_id(4))?
+    assert lost_reports("ns", e.n.root)?[0].lost is .Some(x) && x.writes.len() == 1
+    // A purge takes its records out of the report, too.
+    assert names_reported(e, 3)?
+    assert reason(e.run(.Purge { ids: [node_id(3)], reason: "" })) == ""
+    assert UploadBook.erased("ns").n >= e.n.root.purges[0].seq.n
+    assert !names_reported(e, 3)?
+    assert reason(e.run(.LostWrites { node: "a", take: false })) == ""
+    assert e.n.root.open_logs.is_empty() && !exists("ns/lost/a/1") && !exists("ns/n/a") && exists("ns/n/b")
+    assert reason(e.run(.LostWrites { node: "a", take: false })) == "Code.NotFound"
+}
+
+fn names_reported(d: Desk, n: u64) -> bool needs { Bench } fails { norma.core.Fault } {
+    for r in lost_reports("ns", d.n.root)? { if r.lost is .Some(x) { for w in x.writes { if names_of(w).contains(node_id(n)) { return true } } } }
+    false
+}
+
+/// A machine whose disk was replaced can't answer for its log. One with nothing to report closes it.
+fn check_gone_disk() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk(RULES)?
+    assert broken(d.write([.Put(bare(1))])) == ""
+    let e = Desk { n: claim("ns", Config { node: "a", fast_dir: .Some("/new/ns") })?, tickets: 100, answers: Map.new() }
+    assert e.n.root.open_logs.len() == 1
+    let f = Desk { n: claim("ns", Config { node: "b", fast_dir: .Some("/b/ns") })?, tickets: 200, answers: Map.new() }
+    assert f.n.root.open_logs.len() == 2
+    report_old_logs("/new", "a")
+    norma.core.TimerControl.advance(100_000_000_000)
+    assert broken(f.write([.Put(bare(2))])) == ""
+    f.settle()
+    assert f.n.root.open_logs.len() == 1 && f.n.root.open_logs[0].epoch.n == 1
+    assert exists("ns/n/a")
+}
+
 test "each write rule holds for folded and unfolded records" {
     for eager in [1u64, 3u64, 1000u64] {
         let r = provide {
@@ -191,4 +250,22 @@ test "a merge lands in one commit, or not at all" {
         } { try check_merges() }
         assert r is .Ok(_)
     }
+}
+
+test "lost fast writes are imported once, and purged ones never" {
+    let r = provide {
+        norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+        norma.core.Jobs.Fake(0, 1000), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+        norma.core.Commands.Fake,
+    } { try check_lost_writes() }
+    assert r is .Ok(_)
+}
+
+test "an empty report closes its log, and a lost disk needs an operator" {
+    let r = provide {
+        norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+        norma.core.Jobs.Fake(0, 1000), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+        norma.core.Commands.Fake,
+    } { try check_gone_disk() }
+    assert r is .Ok(_)
 }

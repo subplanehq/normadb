@@ -191,6 +191,7 @@ priv fn overdue(mut seats: Vec<Seat>, now: i64) -> Vec<str> {
 /// Runs until [[stop_writers]], and then until every accepted write is committed. Run it in a task of
 /// its own, before the first request.
 pub fn run_writers(c: RunConfig) needs { Ports, Hall, norma.core.Caretaker, std.tasks.Tasks } {
+    if c.fast_dir is .Some(d) { report_old_logs(d, c.node) }
     scope {
         let jobs = [fork { serve_all(c) } for _ in 0..std.num.max(c.tasks, 1)]
         let care = [fork { care_for(i, c.caretakers) } for i in 0..c.caretakers]

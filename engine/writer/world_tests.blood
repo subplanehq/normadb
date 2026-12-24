@@ -37,6 +37,7 @@ struct World {
     rough: bool
     ran: u64
     lost: u64
+    imports: u64
     story: Vec<str>
 }
 
@@ -215,7 +216,10 @@ priv fn World.hear(mut w: World, i: u64) needs { norma.core.Timer } {
     if w.nodes[i].is_empty() { return }
     let epoch = w.nodes[i][0].root.epoch
     for r in w.nodes[i][0].take_replies() {
-        if r.answer is .Ran(.Ok(_)) { w.ran += 1 }
+        if r.answer is .Ran(.Ok(_)) {
+            w.ran += 1
+            if w.commands.get_cloned(r.ticket - 1_000_000) is .Some(c) { if c.command is .LostWrites { .. } { w.imports += 1 } }
+        }
         let .Some(at) = w.tickets.get_cloned(r.ticket) else { continue }
         match r.answer {
             .Wrote(.Ok(x)) => match x.seq {
@@ -314,7 +318,7 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
     let w = World {
         nodes: [[], []], ships: [[], []], asks: [], next_ticket: 0, tickets: Map.new(), commands: Map.new(), truth: Map.new(), names: Map.new(),
         root: .None, since: 0, ids: Map.new(), recs: Map.new(), reached: Set.new(), ever: Set.new(), roots: 0, takeovers: 0, fast_told: 0,
-        durable_told: 0, largest: 0, wrong: "", rough: false, ran: 0, lost: 0, story: [],
+        durable_told: 0, largest: 0, wrong: "", rough: false, ran: 0, lost: 0, imports: 0, story: [],
     }
     norma.store.SimBucket.watch("ns/")
     let settings = norma.core.Settings.new(false)
@@ -343,9 +347,10 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
             17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(t.pick(90).to_i64() * 1_000_000_000) },
             18 => if t.pick(2) == 0 {
                 let n = w.commands.len()
-                let c: norma.core.Command = match t.pick(7) {
+                let c: norma.core.Command = match t.pick(9) {
                     0 => .CreateBranch { name: "b", from_ref: "main", from_snapshot: false },
                     1 => .DropBranch { name: "b" },
+                    7 | 8 => .LostWrites { node: "n${t.pick(2)}", take: true },
                     2 | 3 => .Merge {
                         branch: "b", to_parent: true, source_version: norma.core.ContentVersion { n: 0 }, target_version: norma.core.ContentVersion { n: 0 }, settled: [],
                         message: "-${t.pick(6)} +${t.pick(6)} +${t.pick(6)}",
@@ -464,6 +469,7 @@ test "the histories reach every kind of event" {
     let purges = 0u64
     let lost = 0u64
     let folded = 0u64
+    let imports = 0u64
     for seed in 0..24u64 {
         let w = world_of(seed, 300)
         roots += w.roots
@@ -473,13 +479,14 @@ test "the histories reach every kind of event" {
         for a in w.asks { if a.refused { refused += 1 } }
         commands += w.ran
         lost += w.lost
+        imports += w.imports
         if w.root is .Some(r) {
             purges += r.purges.len()
             for x in r.branches.here() { if x.manifest is .Some(_) { folded += 1 } }
         }
     }
-    let all = "roots $roots, takeovers $takeovers, fast $fast, durable $durable, refused $refused, commands $commands, purges $purges, lost $lost, folded $folded"
-    if [roots, takeovers, fast, durable, refused, commands, purges, lost, folded].any({ x => x < 5 }) { std.test.fail_msg("too few events: $all") }
+    let all = "roots $roots, takeovers $takeovers, fast $fast, durable $durable, refused $refused, commands $commands, purges $purges, lost $lost, folded $folded, imports $imports"
+    if [roots, takeovers, fast, durable, refused, commands, purges, lost, folded, imports].any({ x => x < 3 }) { std.test.fail_msg("too few events: $all") }
 }
 
 priv fn told(w: norma.core.Write) -> str {

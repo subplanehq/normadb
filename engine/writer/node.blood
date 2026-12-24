@@ -37,7 +37,7 @@ priv struct Item {
 /// A page of request IDs: places in the table.
 priv struct IdPage { object: norma.core.ObjectRef, places: Vec<u64> }
 
-priv struct Asked { ticket: u64, request: norma.core.SeenRequest, c: norma.core.CommandRequest, imported: bool }
+priv struct Asked { ticket: u64, request: norma.core.SeenRequest, c: norma.core.CommandRequest, imported: bool, refused: str }
 
 /// What to deliver: first the objects, then the root.
 pub struct Shipment {
@@ -98,6 +98,8 @@ pub struct Node {
     priv log: Vec<LocalLog>
     priv replies: Vec<Reply>
     priv last_sent: i64
+    /// When it last looked whether open logs were reported.
+    priv looked: i64
     /// Landed commits with their times, to know which are an hour old.
     priv times: Vec<(norma.core.Seq, i64)>
     pub closing: bool
@@ -236,7 +238,7 @@ pub fn Node.command(mut n: Node, ticket: u64, c: norma.core.CommandRequest) need
         return
     }
     if n.closing { say_command(mut n, ticket, .Err(norma.core.Fault.of(.ShuttingDown, "this node is shutting down"))); return }
-    n.commands.push(Asked { ticket, request: norma.core.SeenRequest { request: c.request.clone(), digest, seq: norma.core.Seq { n: 0 } }, c: c.clone(), imported: false })
+    n.commands.push(Asked { ticket, request: norma.core.SeenRequest { request: c.request.clone(), digest, seq: norma.core.Seq { n: 0 } }, c: c.clone(), imported: false, refused: "" })
 }
 
 /// Syncs new `fast` writes to the local log as one group, and confirms them.

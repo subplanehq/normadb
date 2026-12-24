@@ -2,7 +2,12 @@
 /// to [[norma.core.Commands]].
 namespace norma.writer
 
-priv enum Step { Go(Planned), FoldFirst(norma.core.BranchNo) }
+priv enum Step {
+    Go(Planned)
+    FoldFirst(norma.core.BranchNo)
+    /// The command queued writes that must land first.
+    Wait
+}
 
 priv fn alone(change: norma.core.Change) -> Step { .Go(Planned { change: change.clone(), landing: .None }) }
 
@@ -17,6 +22,7 @@ priv fn plan(mut n: Node) -> Step needs { Ports } fails { norma.core.Fault } {
             if tail_full(n) is .Some(b) { return .FoldFirst(b) }
             .Go(plan_ontology(mut n, branch, base_version, source)?)
         },
+        .LostWrites { node, take } => plan_lost(mut n, node, take)?,
         _ => match norma.core.Commands.plan(n.ns, n.root, a.c)? {
             .Ready(c) => alone(c),
             .FoldFirst(b) => .FoldFirst(b),

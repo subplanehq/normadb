@@ -50,12 +50,6 @@ pub fn load_root(ns: str, stored: norma.core.Root) -> norma.core.Root needs { no
     r
 }
 
-/// Where a node that was replaced leaves the `fast` writes that nobody committed.
-pub fn lost_key(ns: str, log: norma.core.OpenLog) -> str { "$ns/lost/${log.node}/${log.epoch.n}" }
-
-@derive(Eq, Show, bind.Pack)
-pub struct Lost { pub writes: Vec<norma.core.Write>, pub damaged: bool }
-
 /// The current root, or why there is none.
 priv fn read_root(ns: str) -> norma.core.Object needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
     let pause: i64 = 10_000_000
@@ -79,8 +73,13 @@ pub fn claim(ns: str, config: Config) -> Node needs { Ports } fails { norma.core
     let log = left_behind(config) catch { _ => fail norma.core.Fault.of(.Internal, "the local log can't be read") }
     // The log is this writer's own past if nobody else wrote since. `node` changes with every other
     // writer, and a node that comes back reports its log before it claims.
-    let own = match log { .Some(r) => old.node == config.node && r.epoch <= old.epoch.n, .None => false }
+    let own = match log { .Some(r) => is_own(old, config.node, r), .None => false }
     if !own { if log is .Some(r) { report_lost(ns, config, r, old)? } }
+    // Without a folder, this node was the writer but ended before it started its log.
+    let never_started = config.fast_dir is .Some(d) && (try std.sys.Fs.exists(d)).ok() == .Some(true)
+    if config.fast_dir is .Some(d) {
+        std.sys.Fs.make_dir_all(d) catch { _ => fail norma.core.Fault.of(.Internal, "the folder for the local log can't be made") }
+    }
     let me = norma.core.Timer.random()
     let next = old.clone()
     next.epoch = norma.core.Epoch { n: old.epoch.n + 1 }
@@ -88,10 +87,13 @@ pub fn claim(ns: str, config: Config) -> Node needs { Ports } fails { norma.core
     next.node = config.node.clone()
     next.seq = norma.core.Seq { n: old.seq.n + 1 }
     next.commit = norma.core.Timer.random()
-    if old.uses_fast && old.node != config.node { next.open_logs.push(norma.core.OpenLog { node: old.node.clone(), epoch: old.epoch }) }
+    // A log of this node's own that isn't there any more counts as one that nobody has answered for.
+    if old.uses_fast && (old.node != config.node || (log is .None && !never_started)) { next.open_logs.push(norma.core.OpenLog { node: old.node.clone(), epoch: old.epoch }) }
     // Too many unanswered logs: this writer offers `durable` only, so it never adds another one. It
     // still has a log if an earlier one of its own must be replayed.
     next.uses_fast = config.fast_dir is .Some(_) && (next.open_logs.len() < norma.core.FAST_LOGS_MAX || own)
+    // Restoring an old root finds open logs by these, so they exist before the first `fast` write does.
+    if next.uses_fast { mark_log(ns, config.node)? }
     let until = norma.core.Timer.wall_ns() + config.upload_life_ns
     next.uploads_until = .Some(match old.uploads_until { .Some(t) => std.num.max(t, until), .None => until })
     let sealed = seal_root(next, old, Set.new()) catch { e => fail norma.core.Fault.of(.Internal, "the root can't be claimed: ${e.why}") }
@@ -104,7 +106,12 @@ pub fn claim(ns: str, config: Config) -> Node needs { Ports } fails { norma.core
     // Everything below comes from the root that now carries this epoch, so nothing can be missing.
     let n = open_node(ns, config, me, next, won.0, won.1)?
     if own { if log is .Some(r) { n.replay(r)? } }
-    if n.root.uses_fast { n.start_log(log)? }
+    if n.root.uses_fast {
+        // The writer before this one may have removed the mark while it closed an older log.
+        mark_log(ns, config.node)?
+        n.start_log(log)?
+    }
+    sweep_reports(ns, n.root)
     norma.core.Jobs.observe(ns, n.root)
     norma.core.Upkeep.observe(ns, n.root)
     n
@@ -121,7 +128,7 @@ priv fn open_node(ns: str, config: Config, me: norma.core.Id128, stored: norma.c
         ns: ns.clone(), config: config.clone(), me, root, stored: stored.clone(), etag: etag.clone(), proven,
         ids: IdTable.new(sip_key(secret)), pages: [], loose: [], desks: [], overlays: [], folds: [],
         tombs: [], acls: norma.permissions.AclTable.new(), acls_from: .None, next_record: stored.counters.next_record,
-        queue: [], held: [], commands: [], flight: [], log: [], replies: [], last_sent: 0,
+        queue: [], held: [], commands: [], flight: [], log: [], replies: [], last_sent: 0, looked: 0,
         times: [(stored.seq, norma.core.Timer.now_ns())], closing: false, lost: .None, stuck: "",
     }
     load_requests(mut n)?
@@ -179,35 +186,4 @@ priv fn Node.start_log(mut n: Node, old: Option<Recovered>) needs { Ports } fail
     let first = match old { .Some(r) => r.next_segment, .None => 1 }
     let log = LocalLog.start(dir, n.root.epoch.n, n.me, first, 0, unsettled(n)) catch { _ => fail norma.core.Fault.of(.Internal, "the local log can't be written") }
     n.log = [move log]
-}
-
-/// Leaves the writes of a log that others have overtaken where an operator can take or discard them,
-/// and then deletes the log (section 5). What is committed or purged isn't lost.
-pub fn report_lost(ns: str, config: Config, r: Recovered, root: norma.core.Root) needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs } fails { norma.core.Fault } {
-    // The takeover noted this log under the epoch it saw last. If the note is gone, an operator has
-    // already declared the log lost.
-    let noted: Option<norma.core.OpenLog> = .None
-    for l in root.open_logs { if l.node == config.node && l.epoch.n >= r.epoch && noted is .None { noted = .Some(l.clone()) } }
-    let known: Set<str> = Set.new()
-    for s in stored_fault(try fetch_rows<norma.core.SeenRequest>(ns, root.requests))? { let _ = known.insert(s.request.text.clone()) }
-    for t in root.tail {
-        let b = match t.data { .Inline(b) => b.clone(), .Stored(o) => stored_fault(try load_batch(ns, o))? }
-        for s in b.requests { let _ = known.insert(s.request.text.clone()) }
-    }
-    let tombs = load_tombs(ns, root)?
-    let lost = Lost { writes: [], damaged: r.damaged }
-    for x in r.writes {
-        let w = (try norma.core.unpack<norma.core.Write>(x.body)).ok() ?? continue
-        if known.contains(w.request.text) { continue }
-        if tombs.any({ t => names_of(w).any({ id => t.set.names(id) }) }) { continue }
-        lost.writes.push(w)
-    }
-    let b: buf<u8> = std.buf.new()
-    bind.Pack.pack(lost, mut b)
-    if noted is .Some(l) {
-        if !put_object(lost_key(ns, l), b.view_of(), TRIES) { fail norma.core.Fault.of(.StorageUnavailable, "the lost writes can't be reported") }
-    }
-    if config.fast_dir is .Some(dir) {
-        if (try delete_log(dir)) is .Err(_) { fail norma.core.Fault.of(.Internal, "the old log can't be deleted") }
-    }
 }

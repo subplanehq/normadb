@@ -47,6 +47,11 @@ pub fn Section.matches(s: Section, bytes: [u8]) -> bool { bytes.len() == s.len &
 
 pub fn root_key(ns: str) -> str { "$ns/root" }
 
+/// A mark that this node may hold confirmed `fast` writes on its own disk. It is there from before the
+/// node's claim until its log is closed, so a restore finds open logs without a root. Its contents
+/// don't matter.
+pub fn open_log_key(ns: str, node: str) -> str { "$ns/n/$node" }
+
 pub fn objects_prefix(ns: str) -> str { "$ns/d/" }
 
 pub fn ObjectId.key(id: ObjectId, ns: str) -> str { "$ns/d/${id.epoch.n}/${id.nonce.to_hex()}/${id.n}" }
