@@ -1,0 +1,300 @@
+/// Posting blocks. A term's records are cut into blocks of 128, and a directory entry says where
+/// each block starts and ends. Everything is read in place from the stored bytes.
+///
+/// Directory entry, 16 bytes: first record, last record, offset of the block's data, and the
+/// offset of its best impacts (24 bits) with their count (8 bits).
+///
+/// Block data: the records, as a bitmap or as 16- or 32-bit distances from the first one, and
+/// then one impact per posting. The form follows from the span and the count, so it isn't stored.
+///
+/// Where each word stands in the text is kept apart, because only phrases need it: per block an
+/// offset, and per posting the number of positions and their distances, each in 7-bit groups.
+namespace norma.text
+
+pub const BLOCK: u64 = 128
+priv const ENTRY: u64 = 16
+/// The most best impacts a block keeps. More would be tighter, but each one costs time per query.
+priv const MAX_BEST: u64 = 6
+
+/// Which impacts a part holds.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    /// Two bytes: frequency and length code.
+    Text,
+    /// One byte: the weight.
+    Sparse,
+}
+
+pub fn Codec.width(c: Codec) -> u64 { match c { .Text => 2, .Sparse => 1 } }
+
+/// Whether `a` scores at least as high as `b` for every query.
+@inline priv fn at_least(c: Codec, a: u16, b: u16) -> bool { match c { .Text => dominates(a, b), .Sparse => a >= b } }
+
+@derive(Copy, Eq)
+pub enum Form { Bits, Near, Far }
+
+@inline priv fn form_of(span: u64, n: u64) -> Form {
+    if (span / 64 + 1) * 8 <= n * 2 { .Bits } else if span < 65536 { .Near } else { .Far }
+}
+
+@inline priv fn form_bytes(f: Form, span: u64, n: u64) -> u64 {
+    match f { .Bits => (span / 64 + 1) * 8, .Near => n * 2, .Far => n * 4 }
+}
+
+/// One term's postings, as views into the stored part.
+pub struct Term {
+    pub codec: Codec,
+    /// Number of records with this term.
+    pub df: u64,
+    pub dir: [u8],
+    pub best: [u8],
+    pub data: [u8],
+    /// How many of its records each ACL has, or empty. See `sum_allowed`.
+    pub acls: [u8],
+}
+
+/// A term that no record has.
+pub fn Term.none(codec: Codec) -> Term {
+    let none: [u8] = []
+    Term { codec, df: 0, dir: none, best: none, data: none, acls: none }
+}
+
+/// A term's sections while a part is written.
+pub struct TermBytes {
+    pub dir: std.bytes.Bytes, pub best: std.bytes.Bytes, pub data: std.bytes.Bytes,
+    pub spot_dir: std.bytes.Bytes, pub spots: std.bytes.Bytes,
+}
+
+/// Word positions of many postings, encoded one after another. Posting `i` ends at `ends[i]`.
+pub struct Spots { pub ends: Vec<u32>, pub bytes: std.bytes.Bytes }
+
+pub fn Spots.new() -> Spots { Spots { ends: [], bytes: std.bytes.Bytes.new() } }
+pub fn Spots.clear(mut s: Spots) { s.ends.clear(); s.bytes.clear() }
+
+priv fn push_varint(mut out: std.bytes.Bytes, value: u32) {
+    let x = value
+    while x >= 128 { out.push_byte((x & 127 | 128).to_u8()); x >>= 7 }
+    out.push_byte(x.to_u8())
+}
+
+/// Adds a posting, whose positions ascend.
+pub fn Spots.push(mut s: Spots, at: [u32]) {
+    push_varint(mut s.bytes, at.len.to_u32())
+    let last: u32 = 0
+    for x in at { push_varint(mut s.bytes, x - last); last = x }
+    s.ends.push(s.bytes.len().to_u32())
+}
+
+/// Adds a posting that is already encoded.
+pub fn Spots.push_raw(mut s: Spots, bytes: [u8]) { s.bytes.push_bytes(bytes); s.ends.push(s.bytes.len().to_u32()) }
+
+/// Reads numbers in 7-bit groups. Past the end or in damaged bytes it gives 0, and never traps.
+pub struct Varints { pub bytes: [u8], pub at: u64 }
+
+@overflow(wrap)
+pub fn Varints.next(mut v: Varints) -> u32 {
+    let x: u32 = 0
+    let shift: u32 = 0
+    while v.at < v.bytes.len && shift < 35 {
+        let b = v.bytes[v.at].to_u32()
+        v.at += 1
+        x |= if shift < 32 { (b & 127) << shift } else { 0 }
+        if b < 128 { return x }
+        shift += 7
+    }
+    0
+}
+
+/// The impacts of a block that no other posting in it can beat. Together they are at least as good
+/// as every posting. Past `MAX_BEST`, neighbours are joined into one that beats both.
+priv fn best_impacts(c: Codec, imps: [u16], mut out: Vec<u16>) {
+    out.clear()
+    for x in imps {
+        let covered = false
+        for y in out { if at_least(c, y, x) { covered = true; break } }
+        if covered { continue }
+        out.retain { y => !at_least(c, x, y) }
+        out.push(x)
+    }
+    // Ascending by frequency, so also ascending by length: a neighbour loses the least.
+    out.sort()
+    while out.len() > MAX_BEST {
+        let at: u64 = 0
+        let least = std.u64.MAX
+        for i in 0..out.len() - 1 {
+            let loss = ((out[i + 1] >> 8) - (out[i] >> 8)).to_u64() * ((out[i + 1] & 255) - (out[i] & 255)).to_u64()
+            if loss < least { least = loss; at = i }
+        }
+        let joined = (out[at + 1] & 65280) | (out[at] & 255)
+        out[at] = joined
+        let _ = try out.remove(at + 1)
+    }
+}
+
+/// Appends one term. `docs` ascends. Traps if a block's bound wouldn't hold, because a wrong bound
+/// would silently lose results in every later query.
+///
+/// `spots` has the positions of each posting, or nothing if the part keeps none.
+pub fn write_term(c: Codec, docs: [u32], imps: [u16], spots: Spots, mut out: TermBytes)
+    requires docs.len == imps.len && (spots.ends.len() == 0 || spots.ends.len() == docs.len)
+{
+    let data_from = out.data.len()
+    let spots_from = out.spots.len()
+    let best_from = out.best.len()
+    let best: Vec<u16> = []
+    let from: u64 = 0
+    while from < docs.len {
+        let to = std.num.min(from + BLOCK, docs.len)
+        let d = docs[from..to]
+        let im = imps[from..to]
+        let base = d[0]
+        let last = d[d.len - 1]
+        let span = (last - base).to_u64()
+        best_impacts(c, im, mut best)
+        for x in im { assert best.any({ y => at_least(c, y, x) }) }
+        out.dir.push_u32_le(base)
+        out.dir.push_u32_le(last)
+        out.dir.push_u32_le((out.data.len() - data_from).to_u32())
+        let best_at = (out.best.len() - best_from) / 2
+        assert best_at < 16777216
+        out.dir.push_u32_le((best_at << 8 | best.len()).to_u32())
+        for y in best { out.best.push_u16_le(y) }
+        match form_of(span, d.len) {
+            .Bits => {
+                let word: u64 = 0
+                let w: u64 = 0
+                for x in d {
+                    let r = (x - base).to_u64()
+                    while r >> 6 > w { out.data.push_u64_le(word); word = 0; w += 1 }
+                    word |= 1 << (r & 63)
+                }
+                out.data.push_u64_le(word)
+            },
+            .Near => { for x in d { out.data.push_u16_le((x - base).to_u16()) } },
+            .Far => { for x in d { out.data.push_u32_le(x - base) } },
+        }
+        match c {
+            .Text => { for x in im { out.data.push_u16_le(x) } },
+            .Sparse => { for x in im { out.data.push_byte(x.to_u8()) } },
+        }
+        if spots.ends.len() > 0 {
+            let a = if from == 0 { 0 } else { spots.ends[from - 1].to_u64() }
+            out.spot_dir.push_u32_le((out.spots.len() - spots_from).to_u32())
+            out.spots.push_bytes(spots.bytes.view_of()[a..spots.ends[to - 1].to_u64()])
+        }
+        from = to
+    }
+}
+
+/// A block's place, read from the directory.
+@derive(Copy)
+pub struct Block { pub base: u64, pub last: u64, pub at: u64, pub n: u64, pub form: Form, pub imps: u64 }
+
+@inline pub fn Term.blocks(t: Term) -> u64 { t.dir.len / ENTRY }
+@inline pub fn Term.first(t: Term, i: u64) -> u64 { std.bytes.load_u32_le(t.dir, i * ENTRY).to_u64() }
+@inline pub fn Term.last(t: Term, i: u64) -> u64 { std.bytes.load_u32_le(t.dir, i * ENTRY + 4).to_u64() }
+
+@inline pub fn Term.block(t: Term, i: u64) -> Block {
+    let base = t.first(i)
+    let last = t.last(i)
+    let at = std.bytes.load_u32_le(t.dir, i * ENTRY + 8).to_u64()
+    let n = std.num.min(BLOCK, t.df - i * BLOCK)
+    let form = form_of(last - base, n)
+    Block { base, last, at, n, form, imps: at + form_bytes(form, last - base, n) }
+}
+
+/// The impact at a byte position.
+@inline pub fn Term.impact(t: Term, at: u64) -> u16 {
+    match t.codec { .Text => std.bytes.load_u16_le(t.data, at), .Sparse => t.data[at].to_u16() }
+}
+
+/// The most that any posting of block `i` can add.
+@inline pub fn Term.bound(t: Term, i: u64, w: Weights) -> u32 {
+    let e = std.bytes.load_u32_le(t.dir, i * ENTRY + 12).to_u64()
+    let top: u32 = 0
+    for j in 0..e & 255 { top = std.num.max(top, w.of(std.bytes.load_u16_le(t.best, ((e >> 8) + j) * 2))) }
+    top
+}
+
+/// The first block at or after `from` that ends at or after `doc`.
+pub fn Term.seek(t: Term, from: u64, doc: u64) -> u64 {
+    let n = t.blocks()
+    let lo = from
+    let step: u64 = 1
+    while lo + step <= n && t.last(lo + step - 1) < doc { lo += step; step *= 2 }
+    let hi = std.num.min(lo + step - 1, n)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.last(mid) < doc { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Writes the records of a block to the front of `out`.
+@overflow(wrap)
+pub fn Term.unpack(t: Term, b: Block, mut out: [u32; 128]) {
+    let base = b.base.to_u32()
+    match b.form {
+        .Bits => {
+            let bits = t.data[b.at..b.imps]
+            let i: u64 = 0
+            let from = base
+            let at: u64 = 0
+            while at + 8 <= bits.len {
+                let word = std.bytes.load_u64_le(bits, at)
+                while word != 0 && i < BLOCK {
+                    out[i] = from + word.trailing_zeros().to_u32()
+                    i += 1
+                    word &= word - 1
+                }
+                from += 64
+                at += 8
+            }
+        },
+        .Near => {
+            let near = t.data[b.at..b.at + b.n * 2]
+            for i in 0..std.num.min(b.n, BLOCK) { out[i] = base + std.bytes.load_u16_le(near, i * 2).to_u32() }
+        },
+        .Far => {
+            let far = t.data[b.at..b.at + b.n * 4]
+            for i in 0..std.num.min(b.n, BLOCK) { out[i] = base + std.bytes.load_u32_le(far, i * 4) }
+        },
+    }
+}
+
+/// Calls `f(record, impact)` for every posting, in order.
+@inline pub fn Term.each(t: Term, f: (u32, u16) -> ()) {
+    let recs: [u32; 128] = [0; 128]
+    let width = t.codec.width()
+    for i in 0..t.blocks() {
+        let b = t.block(i)
+        t.unpack(b, mut recs)
+        for j in 0..b.n { f(recs[j], t.impact(b.imps + j * width)) }
+    }
+}
+
+/// Refuses postings that a search couldn't read safely. The records are below `records`.
+pub fn Term.check(t: Term, records: u64) -> bool {
+    let n = t.blocks()
+    if t.df == 0 || n != (t.df + BLOCK - 1) / BLOCK { return false }
+    let width = t.codec.width()
+    let recs: [u32; 128] = [0; 128]
+    let after: u64 = 0
+    for i in 0..n {
+        if t.first(i) < after || t.last(i) < t.first(i) || t.last(i) >= records { return false }
+        after = t.last(i) + 1
+        let b = t.block(i)
+        if b.imps + b.n * width > t.data.len { return false }
+        let e = std.bytes.load_u32_le(t.dir, i * ENTRY + 12).to_u64()
+        if e & 255 == 0 || ((e >> 8) + (e & 255)) * 2 > t.best.len { return false }
+        if b.form == .Bits {
+            let bits: u64 = 0
+            for w in 0..(b.imps - b.at) / 8 { bits += std.bytes.load_u64_le(t.data, b.at + w * 8).popcount() }
+            if bits != b.n { return false }
+        }
+        t.unpack(b, mut recs)
+        if recs[0].to_u64() != b.base || recs[b.n - 1].to_u64() != b.last { return false }
+        for j in 1..b.n { if recs[j] <= recs[j - 1] { return false } }
+    }
+    true
+}

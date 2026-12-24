@@ -67,6 +67,24 @@ pub fn RecordSet.insert(mut s: RecordSet, r: RecNo) -> bool requires r.n < SET_R
     true
 }
 
+/// Adds the records of a block whose bits are set in `words`.
+pub fn RecordSet.add_block(mut s: RecordSet, block: u32, words: [u64]) requires words.len == WORDS && block.to_u64() < SET_RECORDS_MAX / BLOCK_LEN {
+    let any: u64 = 0
+    for w in words { any |= w }
+    if any == 0 { return }
+    let b = block.to_u64()
+    if b >= s.index.len() { grow(mut s.index, b + 1, 0) }
+    if s.index[b] == 0 {
+        grow(mut s.words, s.words.len() + WORDS, 0)
+        s.index[b] = (s.words.len() / WORDS).to_u32()
+    }
+    let at = (s.index[b].to_u64() - 1) * WORDS
+    for i in 0..WORDS {
+        s.count += (words[i] & ~s.words[at + i]).popcount()
+        s.words[at + i] |= words[i]
+    }
+}
+
 /// Whether the record was in the set.
 pub fn RecordSet.remove(mut s: RecordSet, r: RecNo) -> bool {
     if !s.contains(r) { return false }

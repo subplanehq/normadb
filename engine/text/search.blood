@@ -1,0 +1,508 @@
+/// Top-k search that skips what can't reach the results.
+///
+/// The records are cut into windows. For each window, the bounds of the blocks that touch it add up
+/// to the most any record in it can score. Windows below the current k-th score are skipped. Inside
+/// a window, terms whose bounds together stay below that score can't make a result alone, so only
+/// the others are read in full (MaxScore), and the rest are looked up for the records left.
+///
+/// The result is exact: the same records, scores and order as scoring everything. A large search is
+/// split into ranges of records that run on several cores and share the k-th score.
+namespace norma.text
+
+/// Records per window.
+priv const SHIFT: u64 = 11
+priv const WINDOW: u64 = 2048
+/// Windows searched first, best bound first, so that the k-th score rises early.
+priv const FIRST: u64 = 32
+
+/// When a search is split over cores. Splitting costs time too.
+@derive(Copy)
+pub struct Split {
+    /// The fewest postings that are worth it.
+    pub postings: u64 = 100000
+    /// The fewest windows in a range.
+    pub windows: u64 = 32
+}
+
+/// A result.
+@derive(Copy, Eq, Show)
+pub struct Found { pub score: u32, pub rec: norma.core.Seen }
+
+@inline priv fn better(a: Found, b: Found) -> bool { a.score > b.score || (a.score == b.score && a.rec < b.rec) }
+
+/// The best `k` so far, over any number of parts. A heap with the worst one at the root.
+pub struct Top { priv heap: Vec<Found>, priv k: u64 }
+
+pub fn Top.new(k: u64) -> Top requires k > 0 { Top { heap: [], k } }
+
+pub fn Top.len(t: Top) -> u64 { t.heap.len() }
+
+/// A record that scores less than this can't be a result.
+@inline pub fn Top.floor(t: Top) -> u32 { if t.heap.len() < t.k { 1 } else { t.heap[0].score } }
+
+pub fn Top.offer(mut t: Top, x: Found) {
+    if t.heap.len() < t.k {
+        t.heap.push(x)
+        let i = t.heap.len() - 1
+        while i > 0 {
+            let up = (i - 1) / 2
+            if !better(t.heap[up], t.heap[i]) { break }
+            t.heap.swap(i, up)
+            i = up
+        }
+        return
+    }
+    if !better(x, t.heap[0]) { return }
+    t.heap[0] = x
+    let i: u64 = 0
+    loop {
+        let c = i * 2 + 1
+        if c >= t.heap.len() { break }
+        if c + 1 < t.heap.len() && better(t.heap[c], t.heap[c + 1]) { c += 1 }
+        if !better(t.heap[i], t.heap[c]) { break }
+        t.heap.swap(i, c)
+        i = c
+    }
+}
+
+/// Best first. Ties go to the lower record number.
+pub fn Top.sorted(t: Top) -> Vec<Found> {
+    let out = t.heap.clone()
+    out.sort_by { a, b => if better(a, b) { .Less } else if better(b, a) { .Greater } else { .Equal } }
+    out
+}
+
+/// Where one term's reading stands. A block stays unpacked while neighbouring windows need it.
+priv struct Cursor { at: u64, open: u64, block: Block, recs: [u32; 128] }
+
+priv fn Cursor.new() -> Cursor {
+    Cursor { at: 0, open: std.u64.MAX, block: Block { base: 0, last: 0, at: 0, n: 0, form: .Bits, imps: 0 }, recs: [0; 128] }
+}
+
+/// Unpacks block `i` unless it is already open.
+@inline priv fn Cursor.load(mut c: Cursor, t: Term, i: u64) {
+    if c.open == i { return }
+    c.block = t.block(i)
+    t.unpack(c.block, mut c.recs)
+    c.open = i
+}
+
+/// The first position in the open block whose record is at least `rec`.
+@inline priv fn Cursor.position(c: Cursor, rec: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = c.block.n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.recs[mid] < rec { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// What a query needs of one part.
+pub struct Wanted {
+    pub terms: Vec<Term>
+    pub weights: Vec<Weights>
+    /// Each group needs one of its terms in a record. Empty for a query where any word will do.
+    pub groups: Vec<Vec<u64>>
+    pub phrases: Vec<Phrase>
+    /// Positions of each term, if there are phrases.
+    pub spots: Vec<TermSpots>
+    pub split: Split = Split {}
+}
+
+/// Terms that stand next to each other, in this order. One of the ways is enough.
+pub struct Phrase { pub ways: Vec<Vec<u64>> }
+
+/// Buffers that one range reuses for all its windows.
+priv struct Scratch {
+    bounds: Vec<u32>, total: Vec<u32>, acc: Vec<u32>, bits: Vec<u64>, all: Vec<u64>,
+    order: Vec<u64>, rest: Vec<u32>, recs: Vec<u32>, scores: Vec<u32>, cursors: Vec<Cursor>, blocks: Vec<BlockBounds>,
+}
+
+/// Bounds of the blocks from `from` on. Empty for a rare term, whose blocks are never skipped.
+priv struct BlockBounds { from: u64, most: Vec<u32> }
+
+/// The windows of one range, and the k-th score that all ranges have reached together.
+priv struct Range { from: u64, to: u64 }
+
+/// Fills `row[w]` with the most that the term can add in window `range.from + w`.
+priv fn window_bounds(t: Term, w: Weights, windows: u64, range: Range, mut row: [u32], mut out: BlockBounds) {
+    let i = t.seek(0, range.from << SHIFT)
+    out.from = i
+    let end = range.to << SHIFT
+    if t.df <= windows * 4 {
+        // Few postings per window: take each one's own weight. Blocks would cover many windows.
+        let recs: [u32; 128] = [0; 128]
+        let width = t.codec.width()
+        while i < t.blocks() && t.first(i) < end {
+            let b = t.block(i)
+            t.unpack(b, mut recs)
+            for j in 0..b.n {
+                let at = recs[j].to_u64() >> SHIFT
+                if at >= range.from && at < range.to {
+                    row[at - range.from] = std.num.max(row[at - range.from], w.of(t.impact(b.imps + j * width)))
+                }
+            }
+            i += 1
+        }
+        return
+    }
+    while i < t.blocks() && t.first(i) < end {
+        let b = t.bound(i, w)
+        out.most.push(b)
+        for j in std.num.max(t.first(i) >> SHIFT, range.from)..std.num.min((t.last(i) >> SHIFT) + 1, range.to) {
+            row[j - range.from] = std.num.max(row[j - range.from], b)
+        }
+        i += 1
+    }
+}
+
+/// Adds a term's weights for the records of the window that starts at `from`. Blocks that can't add
+/// `need` are left out, because their records can't be results whatever the other terms add.
+@overflow(wrap)
+priv fn add_term(t: Term, w: Weights, bounds: BlockBounds, mut c: Cursor, from: u64, need: u32, mut acc: [u32]) {
+    let to = from + WINDOW
+    let i = c.at
+    let n = t.blocks()
+    while i < n && t.first(i) < to {
+        if i - bounds.from < bounds.most.len() && bounds.most[i - bounds.from] < need { i += 1; continue }
+        c.load(t, i)
+        let lo = if c.block.base < from { c.position(from.to_u32()) } else { 0 }
+        let hi = std.num.min(if c.block.last >= to { c.position(to.to_u32()) } else { c.block.n }, BLOCK)
+        match t.codec {
+            .Text => {
+                let im = t.data[c.block.imps..c.block.imps + c.block.n * 2]
+                for j in lo..hi { acc[c.recs[j].to_u64() & (WINDOW - 1)] += w.of(std.bytes.load_u16_le(im, j * 2)) }
+            },
+            .Sparse => {
+                let im = t.data[c.block.imps..c.block.imps + c.block.n]
+                for j in lo..hi { acc[c.recs[j].to_u64() & (WINDOW - 1)] += w.of(im[j].to_u16()) }
+            },
+        }
+        if c.block.last >= to { break }
+        i += 1
+    }
+}
+
+/// Sets the bits of the term's records in the window. The cursor has the term's blocks in reach.
+priv fn mark_term(t: Term, mut c: Cursor, from: u64, mut bits: [u64]) {
+    let to = from + WINDOW
+    let i = c.at
+    while i < t.blocks() && t.first(i) < to {
+        c.load(t, i)
+        for j in 0..c.block.n {
+            let r = c.recs[j].to_u64()
+            if r >= from && r < to { bits[(r - from) / 64] |= 1u64 << (r & 63) }
+        }
+        i += 1
+    }
+}
+
+/// Adds a term's weights to the records in `recs`, which ascend. Looks each one up in the stored
+/// block, because few of its 128 postings are needed.
+@overflow(wrap)
+priv fn add_to(t: Term, w: Weights, from: u64, recs: [u32], mut scores: [u32]) {
+    let i = from
+    let n = t.blocks()
+    let width = t.codec.width()
+    let open = std.u64.MAX
+    let b = Block { base: 0, last: 0, at: 0, n: 0, form: .Far, imps: 0 }
+    // For a bitmap: the word reached, and how many postings come before it.
+    let word: u64 = 0
+    let before: u64 = 0
+    for k in 0..recs.len {
+        let r = recs[k].to_u64()
+        if i < n && t.last(i) < r { i = t.seek(i + 1, r) }
+        if i >= n { return }
+        if open != i {
+            if t.first(i) > r { continue }
+            b = t.block(i)
+            open = i
+            word = 0
+            before = 0
+        }
+        if b.base > r { continue }
+        let d = r - b.base
+        match b.form {
+            .Bits => {
+                while word < d >> 6 { before += std.bytes.load_u64_le(t.data, b.at + word * 8).popcount(); word += 1 }
+                let x = std.bytes.load_u64_le(t.data, b.at + word * 8)
+                let bit: u64 = 1u64 << (d & 63)
+                if x & bit != 0 { scores[k] += w.of(t.impact(b.imps + (before + (x & (bit - 1)).popcount()) * width)) }
+            },
+            .Near => {
+                let lo: u64 = 0
+                let len = b.n
+                while len > 1 {
+                    let half = len / 2
+                    lo += if std.bytes.load_u16_le(t.data, b.at + (lo + half) * 2) <= d { half } else { 0 }
+                    len -= half
+                }
+                if std.bytes.load_u16_le(t.data, b.at + lo * 2) == d { scores[k] += w.of(t.impact(b.imps + lo * width)) }
+            },
+            .Far => {
+                let lo: u64 = 0
+                let len = b.n
+                while len > 1 {
+                    let half = len / 2
+                    lo += if std.bytes.load_u32_le(t.data, b.at + (lo + half) * 4) <= d { half } else { 0 }
+                    len -= half
+                }
+                if std.bytes.load_u32_le(t.data, b.at + lo * 4) == d { scores[k] += w.of(t.impact(b.imps + lo * width)) }
+            },
+        }
+    }
+}
+
+/// Searches one part, and gives what can still be among the best `k` after the results in `so_far`.
+/// `masked` are records of the part that the snapshot hides. Only records that `scope` allows can
+/// change anything.
+pub fn search(p: TextPart, q: Wanted, scope: norma.core.Scope, masked: norma.core.RecordSet, deadline: norma.core.Deadline, so_far: Top) -> Vec<Found>
+    needs { norma.core.Timer, std.tasks.Tasks } fails { norma.core.IndexError }
+    requires q.terms.len() == q.weights.len()
+{
+    let windows = (p.records + WINDOW - 1) >> SHIFT
+    if q.terms.is_empty() || windows == 0 { return [] }
+    let postings: u64 = 0
+    for t in q.terms { postings += t.df }
+    let width = if postings >= q.split.postings { std.tasks.Tasks.width() } else { 1 }
+    // More ranges than cores, because they don't take the same time.
+    let n = if width < 2 { 1 } else { std.num.clamp(windows / q.split.windows, 1, width * 3) }
+    let floor: std.sync.Atomic<u32> = std.sync.Atomic.new(so_far.floor())
+    let k = so_far.k
+    if n == 1 {
+        return search_range(p, q, scope, masked, Range { from: 0, to: windows }, k, floor, deadline)?
+    }
+    let ranges: Vec<Range> = []
+    for i in 0..n { ranges.push(Range { from: windows * i / n, to: windows * (i + 1) / n }) }
+    let all = std.tasks.par_map_dynamic(ranges, 1) { r => try search_range(p, q, scope, masked, r, k, floor, deadline) }
+    let top = Top.new(k)
+    for x in move all {
+        match x {
+            .Ok(found) => { for y in found { top.offer(y) } },
+            .Err(e) => fail e,
+        }
+    }
+    top.sorted()
+}
+
+priv struct Look { p: view TextPart, q: view Wanted, scope: view norma.core.Scope, masked: view norma.core.RecordSet, permitted: Option<[u64]> }
+
+@overflow(wrap)
+priv fn search_range(p: TextPart, q: Wanted, scope: norma.core.Scope, masked: norma.core.RecordSet, range: Range, k: u64, shared: std.sync.Atomic<u32>, deadline: norma.core.Deadline) -> Vec<Found>
+    needs { norma.core.Timer } fails { norma.core.IndexError }
+{
+    let look = Look { p, q, scope, masked, permitted: if scope.permitted() is .Some(a) { .Some(a.words()) } else { .None } }
+    let top = Top.new(k)
+    let windows = range.to - range.from
+    let n = q.terms.len()
+    let s = Scratch {
+        bounds: Vec.filled(n * windows, 0), total: Vec.filled(windows, 0), acc: Vec.filled(WINDOW, 0),
+        bits: Vec.filled(WINDOW / 64, 0), all: Vec.filled(WINDOW / 64, 0),
+        order: [], rest: [], recs: Vec.filled(WINDOW, 0), scores: Vec.filled(WINDOW, 0), cursors: [], blocks: [],
+    }
+    let whole = (p.records + WINDOW - 1) >> SHIFT
+    for i in 0..n {
+        deadline.check()?
+        s.cursors.push(Cursor.new())
+        s.blocks.push(BlockBounds { from: 0, most: [] })
+        window_bounds(q.terms[i], q.weights[i], whole, range, mut s.bounds.slice_mut(i * windows, (i + 1) * windows), mut s.blocks[i])
+        let row = s.bounds.view_of()[i * windows..(i + 1) * windows]
+        let total = s.total.slice_mut(0, windows)
+        for j in 0..windows { total[j] += row[j] }
+    }
+    // A window without any term of a group has no results.
+    for g in q.groups {
+        for w in 0..windows {
+            let some = false
+            for t in g { if s.bounds[t * windows + w] > 0 { some = true; break } }
+            if !some { s.total[w] = 0 }
+        }
+    }
+    // Start with the windows that promise most.
+    let first: Vec<(u32, u32)> = []
+    for w in 0..windows {
+        let x = s.total[w]
+        if first.len() == FIRST && x <= first[FIRST - 1].0 { continue }
+        if first.len() == FIRST { first[FIRST - 1] = (x, w.to_u32()) } else { first.push((x, w.to_u32())) }
+        let i = first.len() - 1
+        while i > 0 && first[i].0 > first[i - 1].0 { first.swap(i, i - 1); i -= 1 }
+    }
+    for f in first {
+        let w = f.1.to_u64()
+        if f.0 < agreed(top, shared) || f.0 == 0 { break }
+        for i in 0..n { s.cursors[i].at = q.terms[i].seek(s.blocks[i].from, (range.from + w) << SHIFT) }
+        look.window(range, w, shared, mut s, mut top)
+        s.total[w] = 0
+    }
+    for i in 0..n { s.cursors[i].at = s.blocks[i].from }
+    let done: u64 = 0
+    for w in 0..windows {
+        if s.total[w] < agreed(top, shared) { continue }
+        if done % 16 == 0 { deadline.check()? }
+        done += 1
+        for i in 0..n { s.cursors[i].at = q.terms[i].seek(s.cursors[i].at, (range.from + w) << SHIFT) }
+        look.window(range, w, shared, mut s, mut top)
+    }
+    top.sorted()
+}
+
+/// The k-th score so far, over all ranges. It is at least 1.
+@inline priv fn agreed(t: Top, shared: std.sync.Atomic<u32>) -> u32 { std.num.max(t.floor(), shared.load(.Relaxed)) }
+
+@overflow(wrap)
+priv fn Look.window(l: Look, range: Range, w: u64, shared: std.sync.Atomic<u32>, mut s: Scratch, mut top: Top) {
+    let p = l.p
+    let q = l.q
+    let windows = range.to - range.from
+    let from = (range.from + w) << SHIFT
+    // Terms with postings here, by rising bound. `rest[i]` is what the first `i` can add together.
+    s.order.clear()
+    for i in 0..q.terms.len() {
+        let b = s.bounds[i * windows + w]
+        if b == 0 { continue }
+        s.order.push(i)
+        let j = s.order.len() - 1
+        while j > 0 && s.bounds[s.order[j - 1] * windows + w] > b { s.order.swap(j, j - 1); j -= 1 }
+    }
+    s.rest.clear()
+    s.rest.push(0)
+    for i in 0..s.order.len() {
+        let x = s.rest[i] + s.bounds[s.order[i] * windows + w]
+        s.rest.push(x)
+    }
+    let floor = agreed(top, shared)
+    let split: u64 = 0
+    // Records need more than a score if some terms are required, so then all terms are read.
+    if q.groups.is_empty() { while split < s.order.len() && s.rest[split + 1] < floor { split += 1 } }
+    if split == s.order.len() { return }
+
+    let all = s.rest[s.order.len()]
+    let acc = s.acc.slice_mut(0, WINDOW)
+    acc.fill(0)
+    for i in split..s.order.len() {
+        let t = s.order[i]
+        let need = floor - std.num.min(all - s.bounds[t * windows + w], floor)
+        add_term(q.terms[t], q.weights[t], s.blocks[t], mut s.cursors[t], from, need, mut acc)
+    }
+    if !q.groups.is_empty() {
+        for x in mut s.all { x = std.u64.MAX }
+        for g in q.groups {
+            for x in mut s.bits { x = 0 }
+            for t in g { if s.bounds[t * windows + w] > 0 { mark_term(q.terms[t], mut s.cursors[t], from, mut s.bits) } }
+            for i in 0..WINDOW / 64 { s.all[i] &= s.bits[i] }
+        }
+        for i in 0..WINDOW { if (s.all[i / 64] >> (i & 63)) & 1 == 0 { acc[i] = 0 } }
+    }
+    // Records that can still be results, and that have a permitted list as the part knows it.
+    let recs = s.recs.slice_mut(0, WINDOW)
+    let scores = s.scores.slice_mut(0, WINDOW)
+    let least = std.simd.u32x8.splat(std.num.max(floor - std.num.min(s.rest[split], floor), 1) - 1)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < WINDOW {
+        let hit = (std.simd.u32x8.load_slice(acc, i) > least).bitmask()
+        while hit != 0 {
+            let j = i + hit.trailing_zeros().to_u64()
+            hit &= hit - 1
+            recs[n & (WINDOW - 1)] = (from + j).to_u32()
+            scores[n & (WINDOW - 1)] = acc[j]
+            n += 1
+        }
+        i += 8
+    }
+    if l.permitted is .Some(ok) {
+        let kept: u64 = 0
+        for k in 0..n {
+            let r = recs[k]
+            let x = scores[k]
+            recs[kept] = r
+            scores[kept] = x
+            kept += if has(ok, p.acl_of(r.to_u64())) { 1 } else { 0 }
+        }
+        n = kept
+    }
+    // The other terms, best first. Records that can't reach the floor any more drop out.
+    while split > 0 && n > 0 {
+        split -= 1
+        let t = s.order[split]
+        add_to(q.terms[t], q.weights[t], s.cursors[t].at, recs[0..n], mut scores[0..n])
+        let least = floor - std.num.min(s.rest[split], floor)
+        let kept: u64 = 0
+        for k in 0..n {
+            let r = recs[k]
+            let x = scores[k]
+            recs[kept] = r
+            scores[kept] = x
+            kept += if x >= least { 1 } else { 0 }
+        }
+        n = kept
+    }
+    for k in 0..n {
+        if scores[k] < agreed(top, shared) { continue }
+        let rec = norma.core.RecNo.of(p.rec(recs[k].to_u64()))
+        let .Some(seen) = l.scope.folded(rec) else { continue }
+        if l.masked.contains(rec) || !has_phrases(q, recs[k].to_u64()) { continue }
+        top.offer(Found { score: scores[k], rec: seen })
+        // Only a k-th score is a floor for the other ranges.
+        let mine = top.floor()
+        let known = shared.load(.Relaxed)
+        while known < mine {
+            let (now, done) = shared.compare_exchange(known, mine, .Relaxed, .Relaxed)
+            if done { break }
+            known = now
+        }
+    }
+}
+
+/// Whether local record `r` has every phrase of the query.
+priv fn has_phrases(q: Wanted, r: u64) -> bool {
+    for x in q.phrases {
+        let found = false
+        for way in x.ways { if stands_in(q, way, r) { found = true; break } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn stands_in(q: Wanted, way: Vec<u64>, r: u64) -> bool {
+    // Where the phrase can start, after the words seen so far.
+    let starts: Vec<u32> = []
+    let at: Vec<u32> = []
+    for i in 0..way.len() {
+        at.clear()
+        q.terms[way[i]].positions(q.spots[way[i]], r, mut at)
+        if i == 0 { starts = at.clone(); continue }
+        let j: u64 = 0
+        starts.retain { x =>
+            while j < at.len() && at[j].to_u64() < x.to_u64() + i { j += 1 }
+            j < at.len() && at[j].to_u64() == x.to_u64() + i
+        }
+        if starts.is_empty() { return false }
+    }
+    !starts.is_empty()
+}
+
+/// The positions of the term in local record `r`. None if the record doesn't have it.
+priv fn Term.positions(t: Term, spots: TermSpots, r: u64, mut out: Vec<u32>) {
+    let i = t.seek(0, r)
+    if i == t.blocks() || t.first(i) > r { return }
+    let recs: [u32; 128] = [0; 128]
+    let b = t.block(i)
+    t.unpack(b, mut recs)
+    let v = spots.block(i)
+    for j in 0..b.n {
+        let n = v.next()
+        if recs[j].to_u64() < r { for _ in 0..n { let _ = v.next(); if v.at >= v.bytes.len { return } } }
+        else {
+            if recs[j].to_u64() > r { return }
+            let last: u32 = 0
+            for _ in 0..n {
+                if v.at >= v.bytes.len { return }
+                last = last.wrapping_add(v.next())
+                out.push(last)
+            }
+            return
+        }
+    }
+}

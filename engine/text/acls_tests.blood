@@ -1,0 +1,15 @@
+namespace norma.text
+
+test "sums over permitted ACLs" (seed: u64, mut t: std.Tape) {
+    let n = 1 + t.pick(9000)
+    let most = [2u64, 10, 100000][t.pick(3)]
+    let values: Vec<u64> = Vec.filled(n, 0)
+    for _ in 0..t.pick(500) { let i = t.pick(n); values[i] = t.pick(most) }
+    let allowed: Vec<u64> = Vec.filled(t.pick(n / 64 + 2), 0)
+    for i in 0..allowed.len() { if t.bool() { allowed[i] = t.draw<u64>() } }
+    let want: u64 = 0
+    for i in 0..n { if i / 64 < allowed.len() && (allowed[i / 64] >> (i % 64)) & 1 == 1 { want += values[i] } }
+    let out = std.bytes.Bytes.new()
+    write_per_acl(values, mut out)
+    assert sum_allowed(out, allowed) == want
+}
