@@ -51,12 +51,15 @@ pub fn Rights.parse(list: str) -> Rights fails { norma.core.Fault } {
     out
 }
 
+/// The entry of a namespace list that covers all namespaces.
+pub const EVERY: str = "*"
+
 /// One system that may call the engine. Only a digest of its key is kept.
 pub struct Key {
     pub name: str,
     pub digest: Vec<u8>,
     pub rights: Rights,
-    /// Empty means every namespace.
+    /// [[EVERY]] stands for every namespace. An empty list covers none, so a forgotten setting opens nothing.
     pub namespaces: Vec<str>,
     /// Whether it may say for whom it calls.
     pub names_callers: bool,
@@ -72,7 +75,7 @@ pub struct Caller {
     pub namespaces: Vec<str>,
 }
 
-pub fn Caller.covers(c: Caller, ns: str) -> bool { c.namespaces.is_empty() || c.namespaces.contains(ns) }
+pub fn Caller.covers(c: Caller, ns: str) -> bool { c.namespaces.contains(EVERY) || c.namespaces.contains(ns) }
 
 pub fn Caller.needs(c: Caller, r: Right) fails { norma.core.Fault } {
     if c.rights.has(r) { return }
@@ -117,7 +120,10 @@ pub fn Identity.read(lines: [u8]) -> Identity fails { norma.core.Fault } {
     let out = Identity {}
     let text = try { std.text.from_utf8_slice(lines)? } catch { _ => fail wrong(.BadRequest, "", "The headers are not UTF-8.") }
     for line in text.lines() {
-        let .Some(colon) = (try line.find(":")).ok() else { continue }
+        if line.is_empty() { continue }
+        // A folded line continues the one before. Skipping it would cut a group list, and a deny rule with it.
+        if line.starts_with(" ") || line.starts_with("\t") { fail wrong(.BadRequest, "", "A header line starts with a space.") }
+        let .Some(colon) = (try line.find(":")).ok() else { fail wrong(.BadRequest, "", "A header line has no colon.") }
         let name = std.text.ascii_lower_str(line[..colon].clone())
         let value = line[colon + 1..].clone().trim()
         match name {
@@ -174,9 +180,20 @@ pub fn find_key(keys: [Key], authorization: Option<str>) -> Option<u64> {
     found
 }
 
-/// Works out the caller from a known key and the headers. `X-Norma-Caller` is handled before this
-/// by [[Callers]], which fills in a registered list.
+/// The caller behind `X-Norma-Caller`. It gets no right and no namespace that the key in use lacks.
+pub fn identify_registered(key: Key, id: Identity, who: Registered) -> Caller fails { norma.core.Fault } {
+    if !key.names_callers { fail wrong(.CallerNotAllowed, "", "The key \"${key.name}\" may not name a caller.") }
+    if id.user is .Some(_) || id.groups is .Some(_) || id.groups_count is .Some(_) || id.rights is .Some(_) {
+        fail wrong(.BadRequest, "X-Norma-Caller", "X-Norma-Caller can't be used together with the other caller headers.")
+    }
+    let rights = match who.rights { .Some(r) => key.rights.both(r), .None => key.rights }
+    Caller { key: key.name.clone(), user: who.user.clone(), groups: .Some(who.groups.clone()), rights, namespaces: key.namespaces.clone() }
+}
+
+/// Works out the caller from a known key and the headers, without `X-Norma-Caller`.
 pub fn identify(key: Key, id: Identity) -> Caller fails { norma.core.Fault } {
+    // Answering without the registered groups would treat a named caller as none.
+    if id.caller is .Some(_) { fail wrong(.UnknownCaller, "X-Norma-Caller", "The registered caller wasn't looked up.") }
     let named = id.user is .Some(_) || id.groups is .Some(_) || id.groups_count is .Some(_) || id.rights is .Some(_)
     if named && !key.names_callers {
         fail wrong(.CallerNotAllowed, "", "The key \"${key.name}\" may not name a caller.")

@@ -1,0 +1,306 @@
+/// Loads what a query reads: one branch or retained snapshot, split into shards. All of it is immutable, so one copy
+/// serves every query on that snapshot.
+namespace norma.query
+
+/// A root with its rows in place, and what every query under it hides.
+pub struct RootState {
+    pub root: norma.core.Root
+    /// Every restricted and purged record.
+    pub hidden: norma.core.RecordSet
+}
+
+/// What a request's [[ReadAt]] stands for under one root.
+@derive(Eq, Show)
+pub enum Target {
+    Head(norma.core.Branch),
+    Kept(norma.core.Retained),
+}
+
+/// A branch as one root has it: its folded parts and its tail, by shard.
+pub struct Loaded {
+    pub branch: norma.core.BranchNo
+    pub seq: norma.core.Seq
+    pub manifest: norma.core.Manifest
+    pub places: Map<u32, norma.core.ShardNo>
+    pub shards: Vec<norma.core.ShardView>
+    /// Last access lists of deleted records.
+    pub gone: norma.core.LastAcls
+    /// Access lists of the whole tail, for an older snapshot, whose blocks may have moved to other shards since.
+    pub tail_acls: norma.core.TailAcls
+}
+
+pub struct Snapshot {
+    pub ns: str
+    /// Branch name, or `None` if the branch of a retained snapshot was dropped.
+    pub branch: Option<str>
+    /// Name of a retained snapshot.
+    pub name: Option<str>
+    pub seq: norma.core.Seq
+    pub state: Loaded
+    /// For an older snapshot, what today's access lists ask on top of its own, by shard. Empty for the newest one.
+    pub today: Vec<norma.core.Today>
+    /// For an older snapshot, the records that its branch has deleted since.
+    pub gone: norma.core.LastAcls
+    pub hidden: norma.core.RecordSet
+    pub acl_table: Option<norma.core.ObjectRef>
+    pub settings: norma.core.Settings
+}
+
+/// Decodes a whole small object.
+pub fn read_whole<T: bind.Pack>(ns: str, kind: norma.core.ObjectKind, at: norma.core.ObjectRef) -> T needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let bytes = norma.core.Blocks.whole(ns, at)?
+    let got: Result<T, norma.core.Damaged> = Shared.with(bytes) { b => try norma.core.decode_object<T>(kind, b) }
+    Shared.release(move bytes)
+    match move got { .Ok(x) => x, .Err(e) => fail .Damaged(e) }
+}
+
+/// The rows of a section, wherever they are.
+pub fn read_rows<T: bind.Pack + std.Clone>(ns: str, p: norma.core.Paged<T>) -> Vec<T> needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    match p {
+        .Here(rows) => rows.clone(),
+        .Pages(pages) => {
+            let out: Vec<T> = []
+            for page in pages {
+                let rows: Vec<T> = read_whole(ns, .Page, page)?
+                out.append_move(move rows)
+            }
+            out
+        },
+    }
+}
+
+/// Puts the rows that queries need into the root, and collects the hidden records.
+pub fn open_root(ns: str, move root: norma.core.Root) -> RootState needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let hidden = norma.core.RecordSet.new()
+    let restricted = read_rows(ns, root.restricted)?
+    for r in restricted { for x in r.records { hide(mut hidden, x, root)? } }
+    for p in root.purges { for x in read_rows(ns, p.records)? { hide(mut hidden, x, root)? } }
+    root.branches = .Here(read_rows(ns, root.branches)?)
+    root.dropped = .Here(read_rows(ns, root.dropped)?)
+    root.retained = .Here(read_rows(ns, root.retained)?)
+    root.restricted = .Here(restricted)
+    RootState { root, hidden }
+}
+
+priv fn known(r: norma.core.RecNo, root: norma.core.Root) fails { norma.core.IndexError } {
+    if r.n >= root.counters.next_record || r.n >= norma.core.SET_RECORDS_MAX {
+        fail .Damaged(norma.core.Damaged { what: "a record number was never given out" })
+    }
+}
+
+priv fn hide(mut hidden: norma.core.RecordSet, r: norma.core.RecNo, root: norma.core.Root) fails { norma.core.IndexError } {
+    known(r, root)?
+    let _ = hidden.insert(r)
+}
+
+/// Finds the snapshot that a request asks for. `Behind` means that this root is older than `min_seq`.
+pub fn RootState.find(s: RootState, at: ReadAt) -> Target fails { norma.core.Fault } {
+    if at.min_seq is .Some(least) { if s.root.seq.n < least.n { fail norma.core.Fault.of(.Behind, "this commit hasn't arrived here yet") } }
+    if at.snapshot is .Some(name) {
+        for r in s.root.retained.here() {
+            if r.name == name {
+                if at.at_seq is .Some(q) { if q != r.seq { fail norma.core.Fault.of(.SnapshotExpired, "this snapshot has another seq") } }
+                return .Kept(r.clone())
+            }
+        }
+        fail norma.core.Fault.of(.SnapshotNotFound, "no snapshot has this name")
+    }
+    let branch: Option<norma.core.Branch> = .None
+    for b in s.root.branches.here() { if b.name == at.branch { branch = .Some(b.clone()) } }
+    let .Some(b) = branch else { fail norma.core.Fault.of(.BranchNotFound, "no branch has this name") }
+    if at.at_seq is .Some(q) {
+        if q != b.head {
+            for r in s.root.retained.here() { if r.branch == b.no && r.seq == q { return .Kept(r.clone()) } }
+            fail norma.core.Fault.of(.SnapshotExpired, "this commit isn't the newest one, and nobody kept it")
+        }
+    }
+    .Head(b.clone())
+}
+
+/// Every row of the branch's tail, in commit order.
+priv fn tail_rows(ns: str, root: norma.core.Root, branch: norma.core.BranchNo) -> Vec<norma.core.Row> needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let out: Vec<norma.core.Row> = []
+    for t in root.tail {
+        if t.branch != branch { continue }
+        let batch: norma.core.Batch = match t.data { .Inline(b) => b.clone(), .Stored(o) => read_whole(ns, .Batch, o)? }
+        for row in batch.rows { known(row.rec, root)? }
+        out.append_move(move batch.rows)
+    }
+    out
+}
+
+/// The newest row of each record, in order of record number.
+priv fn newest(move rows: Vec<norma.core.Row>) -> Vec<norma.core.Row> {
+    let last: Map<norma.core.RecNo, u64> = Map.new()
+    for i in 0..rows.len() { last.insert(rows[i].rec, i) }
+    let out = [rows[i].clone() for i in 0..rows.len() if last.get_cloned(rows[i].rec) == .Some(i)]
+    out.sort_by { a, b => a.rec.cmp(b.rec) }
+    out
+}
+
+priv fn place_of(places: Map<u32, norma.core.ShardNo>, shards: u16, block: u32) -> norma.core.ShardNo {
+    places.get(block) ?? norma.core.new_block_shard(shards, block)
+}
+
+/// Where a record lives in this snapshot.
+pub fn Loaded.shard_of(l: Loaded, r: norma.core.RecNo) -> u64 { place_of(l.places, l.shards.len().to_u16(), r.block()).n.to_u64() }
+
+/// Splits a manifest and a tail into shards. A relation's row goes to the shards of both its ends as well as to its own,
+/// because its entries live there.
+priv fn split(ns: str, branch: norma.core.BranchNo, seq: norma.core.Seq, manifest: norma.core.Manifest, move rows: Vec<norma.core.Row>) -> Loaded needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let table = read_rows(ns, manifest.blocks)?
+    let count = norma.core.shard_count(table)
+    if count.to_u64() > norma.core.SHARDS_MAX { fail .Damaged(norma.core.Damaged { what: "too many shards" }) }
+    let places: Map<u32, norma.core.ShardNo> = Map.new()
+    for p in table { places.insert(p.block, p.shard) }
+    let last = read_rows(ns, manifest.last_acls)?
+    let gone = norma.core.LastAcls.of(last) catch { norma.core.Damaged { what } => fail .Damaged(norma.core.Damaged { what: what.clone() }) }
+    gone.follow(rows)
+    let parts = read_rows(ns, manifest.parts)?
+    for p in parts { if p.shard.n >= count { fail .Damaged(norma.core.Damaged { what: "a part names an unknown shard" }) } }
+    let clusters = read_rows(ns, manifest.clusters)?
+    let tail = newest(move rows)
+    let all = norma.core.TailAcls.of(tail, { _ => true })
+    let shards: Vec<norma.core.ShardView> = []
+    for k in 0..count.to_u64() {
+        let no = norma.core.ShardNo { n: k.to_u16() }
+        let mine: Vec<norma.core.Row> = []
+        for row in tail {
+            let here = place_of(places, count, row.rec.block()) == no
+            if row.type_no is .Relation { source, destination, .. } {
+                here = here || place_of(places, count, source.block()) == no || place_of(places, count, destination.block()) == no
+            }
+            if here { mine.push(row.clone()) }
+        }
+        let tail_acls = norma.core.TailAcls.of(mine, { block => place_of(places, count, block) == no })
+        shards.push(norma.core.ShardView {
+            namespace_name: ns.clone(), shard: no, seq, settings: manifest.settings.clone(),
+            parts: [p.clone() for p in parts if p.shard == no], clusters: clusters.clone(),
+            blocks: [p.block for p in table if p.shard == no], tail: move mine, tail_acls: move tail_acls,
+        })
+    }
+    Loaded { branch, seq, manifest: manifest.clone(), places: move places, shards: move shards, gone: move gone, tail_acls: move all }
+}
+
+priv fn read_manifest(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.core.Settings) -> norma.core.Manifest needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    match at {
+        .Some(o) => read_whole(ns, .Manifest, o)?,
+        .None => norma.core.Manifest.empty(settings),
+    }
+}
+
+/// A branch as it is now.
+priv fn load_head(ns: str, root: norma.core.Root, b: norma.core.Branch) -> Loaded needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let manifest = read_manifest(ns, b.manifest, root.settings)?
+    // A space that was added since the last fold is searchable at once.
+    manifest.settings = root.settings.clone()
+    split(ns, b.no, b.head, manifest, tail_rows(ns, root, b.no)?)?
+}
+
+/// Turns what an index reports into what a client sees.
+pub fn told<T>(move r: Result<T, norma.core.IndexError>) -> T fails { norma.core.Fault } {
+    match move r { .Ok(x) => x, .Err(e) => fail e.fault() }
+}
+
+pub fn load(ns: str, s: RootState, t: Target) -> Snapshot needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex } fails { norma.core.Fault } {
+    let guarded = s.root.settings.uses_acls
+    match t {
+        .Head(b) => {
+            let state = told(try load_head(ns, s.root, b))?
+            // A branch that began from an older snapshot can hold records that its parent has closed since.
+            let today = if guarded && b.old_start { told(try today_of(ns, s.root, b.no, state))?.0 } else { [] }
+            Snapshot {
+                ns: ns.clone(), branch: .Some(b.name.clone()), name: .None, seq: b.head, state, today, gone: norma.core.LastAcls.new(),
+                hidden: s.hidden.clone(), acl_table: s.root.acl_table, settings: s.root.settings.clone(),
+            }
+        },
+        .Kept(r) => {
+            let state = told(try load_kept(ns, r))?
+            let (today, gone): (Vec<norma.core.Today>, norma.core.LastAcls) = if guarded { told(try today_of(ns, s.root, r.branch, state))? } else { ([], norma.core.LastAcls.new()) }
+            Snapshot {
+                ns: ns.clone(), name: .Some(r.name.clone()), seq: r.seq, hidden: s.hidden.clone(),
+                branch: match s.root.branch(r.branch) { .Some(b) => .Some(b.name.clone()), .None => .None },
+                state, today, gone, acl_table: s.root.acl_table, settings: s.root.settings.clone(),
+            }
+        },
+    }
+}
+
+priv fn lost() -> norma.core.IndexError { .Damaged(norma.core.Damaged { what: "a branch that decides about an old snapshot is gone" }) }
+
+/// What the access lists of today ask of a snapshot of this branch, for each of its shards, and what the branch has deleted.
+priv fn today_of(ns: str, root: norma.core.Root, no: norma.core.BranchNo, state: Loaded) -> (Vec<norma.core.Today>, norma.core.LastAcls)
+    needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex } fails { norma.core.IndexError }
+{
+    if !root.is_loaded() { fail lost() }
+    let .Some(rows) = norma.permissions.levels_of(root, no) else { fail lost() }
+    let levels: Vec<Loaded> = []
+    for b in rows { levels.push(load_head(ns, root, b)?) }
+    let out: Vec<norma.core.Today> = []
+    for view in state.shards {
+        let folded = norma.core.Permissions.folded(view)?
+        let r: Result<norma.core.Today, norma.core.IndexError> = Shared.with(folded) { x => try today_on(ns, norma.core.Acls.of(x.column, view.tail_acls), state, levels) }
+        Shared.release(move folded)
+        match move r { .Ok(t) => out.push(move t), .Err(e) => fail e }
+    }
+    (out, levels[0].gone.clone())
+}
+
+priv fn today_on(ns: str, snap: norma.core.Acls, state: Loaded, levels: [Loaded]) -> norma.core.Today
+    needs { norma.core.Permissions, norma.core.RecordIndex } fails { norma.core.IndexError }
+{
+    if levels.len() == 0 { fail lost() }
+    let own = column_of(ns, levels[0], norma.core.blocks_for(.None, snap, levels[0].gone, []))?
+    let t = Shared.with(own) { c => norma.core.Today.of(snap, norma.core.Acls.of(c, levels[0].tail_acls), levels[0].gone, levels.len()) }
+    Shared.release(move own)
+    for i in 1..levels.len() {
+        let first = column_of(ns, levels[i], norma.core.blocks_for(.Some(t), snap, levels[i].gone, []))?
+        let odd: Vec<norma.core.RecNo> = Shared.with(first) { c => t.strangers(snap, norma.core.Acls.of(c, levels[i].tail_acls), levels[i].gone) }
+        Shared.release(move first)
+        let twins = twins_of(state, levels[i], odd)?
+        let all = column_of(ns, levels[i], norma.core.blocks_for(.Some(t), snap, levels[i].gone, twins))?
+        let next = t.clone()
+        if next.is_complete() { Shared.release(move all); fail lost() }
+        Shared.with(all) { c => next.add_parent(snap, norma.core.Acls.of(c, levels[i].tail_acls), levels[i].gone, twins) }
+        Shared.release(move all)
+        t = next
+    }
+    if !t.is_complete() { fail lost() }
+    t
+}
+
+priv fn column_of(ns: str, l: Loaded, blocks: Vec<u32>) -> Shared<norma.core.AclColumn> from {} needs { norma.core.Permissions } fails { norma.core.IndexError } {
+    let parts: Vec<norma.core.Part> = []
+    for v in l.shards { for p in v.parts { parts.push(p.clone()) } }
+    norma.core.Permissions.column(ns, parts, blocks)?
+}
+
+/// The numbers that a parent has for these records of the snapshot, found by public ID. Both sides may have created one.
+priv fn twins_of(state: Loaded, parent: Loaded, odd: [norma.core.RecNo]) -> Vec<(norma.core.RecNo, norma.core.RecNo)> needs { norma.core.RecordIndex } fails { norma.core.IndexError } {
+    let mine: Vec<norma.core.RecNo> = []
+    let ids: Vec<norma.core.PublicId> = []
+    for k in 0..state.shards.len() {
+        let here: Vec<norma.core.RecNo> = [r for r in odd if state.shard_of(r) == k]
+        if here.len() == 0 { continue }
+        let i: u64 = 0
+        for got in norma.core.RecordIndex.records(state.shards[k], here, false)? {
+            // A deleted record has a list but no record, and is never shown.
+            if got is .Some(x) { mine.push(here[i]); ids.push(x.id.clone()) }
+            i += 1
+        }
+    }
+    let live: Vec<Option<norma.core.RecNo>> = [.None for _ in ids]
+    if ids.len() > 0 {
+        for v in parent.shards {
+            let i: u64 = 0
+            for n in norma.core.RecordIndex.numbers(v, ids)? { if n is .Some(r) { live[i] = .Some(r) }; i += 1 }
+        }
+    }
+    let out: Vec<(norma.core.RecNo, norma.core.RecNo)> = []
+    for i in 0..ids.len() { if norma.core.number_of(ids[i], live[i], parent.gone) is .Some(there) { out.push((mine[i], there)) } }
+    out
+}
+
+priv fn load_kept(ns: str, r: norma.core.Retained) -> Loaded needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    split(ns, r.branch, r.seq, read_whole(ns, .Manifest, r.manifest)?, [])?
+}
