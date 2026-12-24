@@ -63,7 +63,6 @@ pub fn rewrite(mut o: Overlay, mut f: Folded, a: Around, x: norma.core.Rewrite) 
         put_all(mut o, ground(f, a, first), x.puts, mut k)?
         settle(mut o, ground(f, a, first), Map.new(), mut k)?
     }
-    check_deleted(o, ground(f, a, first), gone, mut k)?
     out.rows = [r.clone() for r in k.rows if r.record is .Some(_) || r.rec.n < first]
     out.next_record = k.next_record
     // There is no request whose operations a violation could point to.
@@ -159,19 +158,6 @@ priv fn write_again(mut o: Overlay, g: Ground, names: Vec<str>, mut k: Work) nee
     }
 }
 
-/// A deleted node must not leave relations behind.
-priv fn check_deleted(o: Overlay, g: Ground, ids: Vec<norma.core.PublicId>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
-    let cache: Map<norma.core.PublicId, Option<Found>> = Map.new()
-    for id in ids {
-        if id.is_relation() || k.bad.len() >= VIOLATIONS_MAX { continue }
-        let scene = Scene { overlay: o, folded: g.folded, purges: g.purges, cache }
-        if index_fault(try scene.find(id))? is .Some(_) { continue }
-        for link in index_fault(try scene.links(id))? {
-            k.bad.push(violation(0, link, "missing_end", "${id.text()} is deleted, and this relation still needs it", ""))
-        }
-    }
-}
-
 // Planning ----------------------------------------------------------------------------------------
 
 priv struct Planned { change: norma.core.Change, landing: Option<Landing> }
@@ -237,22 +223,15 @@ priv fn deploy(n: Node, b: norma.core.Branch, o: norma.ontology.Ontology, c: nor
     ]
 }
 
-/// The number that clients know a deployed ontology by. It is 0 for a branch without one.
-pub fn ontology_version(o: Option<norma.core.ObjectRef>) -> u64 ensures { v => v < 0x20_0000_0000_0000 } {
-    let .Some(r) = o else { return 0 }
-    // JSON clients read numbers of up to 53 bits.
-    std.num.max(std.hash.wymix(r.id.nonce.hi ^ r.id.epoch.n, r.id.nonce.lo ^ std.hash.mix64(r.id.n + 1)) & 0x1f_ffff_ffff_ffff, 1)
-}
-
 priv fn plan_ontology(mut n: Node, branch: str, base: u64, source: str) -> Planned needs { Ports } fails { norma.core.Fault } {
     let .Some(b) = n.root.branch_named(branch) else { fail norma.core.Fault.of(.BranchNotFound, "there is no branch $branch") }
     let x = norma.core.Rewrite { branch: b.no, was: b.content, schema: .Some(source.clone()), puts: [], deletes: [] }
-    let now: Option<norma.core.ObjectRef> = .None
+    let now: u64 = 0
     if b.manifest is .Some(at) {
         let m: norma.core.Manifest = stored_fault(try fetch_as<norma.core.Manifest>(n.ns, .Manifest, at))?
-        now = m.ontology
+        now = m.ontology_version()
     }
-    if ontology_version(now) != base { fail norma.core.Fault.of(.VersionChanged, "the ontology changed since version $base") }
+    if now != base { fail norma.core.Fault.of(.VersionChanged, "the ontology changed since version $base") }
     plan_rewrite(mut n, x, norma.core.Change { edits: [], uploads: [] })?
 }
 

@@ -220,10 +220,17 @@ priv fn accept(mut n: Node, ticket: Option<u64>, w: norma.core.Write) needs { Po
     })
 }
 
+/// What decides whether two commands with one request ID are the same.
+priv fn command_digest(c: norma.core.Command) -> norma.core.Digest {
+    // The API works out the expiry from a lifetime, so it differs between tries.
+    let same: norma.core.Command = if c is .Retain { name, branch, .. } { .Retain { name: name.clone(), branch: branch.clone(), expires: .None } } else { c.clone() }
+    norma.core.Digest.of(std.bytes.of_str(std.text.show(same)))
+}
+
 /// Takes a command. It runs alone: every write before it is committed first.
 pub fn Node.command(mut n: Node, ticket: u64, c: norma.core.CommandRequest) needs { Ports } {
     if n.lost is .Some(f) { say_command(mut n, ticket, .Err(f.clone())); return }
-    let digest = norma.core.Digest.of(std.bytes.of_str(std.text.show(c.command)))
+    let digest = command_digest(c.command)
     if n.ids.find(c.request) is .Some(s) {
         say_command(mut n, ticket, if s.digest == digest { .Ok(norma.core.CommandReply { seq: s.seq, replayed: true }) } else { .Err(norma.core.Fault.of(.RequestIdReused, "this request ID was used for another request")) })
         return

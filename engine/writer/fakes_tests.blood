@@ -246,7 +246,14 @@ priv fn fake_plan(root: norma.core.Root, c: norma.core.CommandRequest) -> norma.
             let x = norma.core.Rewrite { branch: norma.core.MAIN, was: b.content, schema: .None, puts: [], deletes: [] }
             for word in message.split(" ") {
                 let n = (try std.num.parse_u64(word[1..word.len()])).ok() ?? continue
-                if word.starts_with("+") { x.puts.push(thing(n, 1000 + n.to_i64())) } else { x.deletes.push(node_id(n)) }
+                if word.starts_with("*") {
+                    // Too large for one batch together.
+                    for i in 0..n {
+                        let r = thing(100 + i, 0)
+                        r.properties[0].value = .Text("$i ${"x".repeat(3_000_000)}")
+                        x.puts.push(r)
+                    }
+                } else if word.starts_with("+") { x.puts.push(thing(n, 1000 + n.to_i64())) } else { x.deletes.push(node_id(n)) }
             }
             .Rows { rows: x, change: norma.core.Change { edits: [.SetSettings(root.settings.clone())], uploads: [] } }
         },

@@ -343,7 +343,7 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
             17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(t.pick(90).to_i64() * 1_000_000_000) },
             18 => if t.pick(2) == 0 {
                 let n = w.commands.len()
-                let c: norma.core.Command = match t.pick(5) {
+                let c: norma.core.Command = match t.pick(7) {
                     0 => .CreateBranch { name: "b", from_ref: "main", from_snapshot: false },
                     1 => .DropBranch { name: "b" },
                     2 | 3 => .Merge {
