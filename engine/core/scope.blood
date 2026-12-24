@@ -1,27 +1,14 @@
-/// The permission check (section 10). This file is the only place that decides whether a caller may see a record.
-///
-/// The compiler enforces that it is asked. Results, counts and graph steps take a `Seen`, and nothing outside
-/// `norma.core` can make one: the field is private, and Blood refuses it even to a package that claims this namespace.
+/// The only place that decides whether a caller may see a record. Nothing outside `norma.core` can make a `Seen`,
+/// so the compiler refuses a result, count or graph step that wasn't checked.
 namespace norma.core
 
-/// Proof that the caller of this query may see the record, in this query's snapshot.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct Seen { priv rec: RecNo }
 
 @inline
 pub fn Seen.no(s: Seen) -> RecNo { s.rec }
 
-/// What one caller may see on one shard of one snapshot. It borrows its parts, so it is cheap to make and to share
-/// with the tasks of a scan.
-///
-/// | For | Ask |
-/// |---|---|
-/// | A row in a folded part | `folded` |
-/// | A row in the tail, or a record found by its number | `fresh` |
-/// | A relation and the node it leads to | `step` |
-/// | A node on the way, or one to count for `strict` BM25 | `node` |
-///
-/// **A relation may be seen only if both its ends may.** `fresh` and `folded` can't know the ends, so whoever returns
+/// A relation may be seen only if both its ends may. `fresh` and `folded` can't know the ends, so whoever returns
 /// a relation as a result checks them too, each on its own shard.
 @derive(Copy)
 pub struct Scope {
@@ -32,23 +19,18 @@ pub struct Scope {
     priv only: Option<view RecordSet>
 }
 
-/// The newest snapshot of a branch without `old_start`. `permitted` is `.None` only in a namespace without access lists. `hidden` holds
-/// every restricted and purged record.
 pub fn Scope.head(permitted: Option<view AclSet>, acls: Acls, hidden: RecordSet) -> Scope from { permitted, acls, hidden } {
     Scope { permitted, acls, today: .None, hidden, only: .None }
 }
 
-/// An older snapshot, or the newest one of a branch with `old_start`. Its records must pass today's lists too.
 pub fn Scope.past(permitted: Option<view AclSet>, acls: Acls, today: Today, hidden: RecordSet) -> Scope from { permitted, acls, today, hidden } requires today.is_complete() {
     Scope { permitted, acls, today: .Some(today), hidden, only: .None }
 }
 
-/// The same scope, with results limited to `only`: the records that pass the filters, types and time.
 pub fn Scope.with_only(s: Scope, only: RecordSet) -> Scope from { s, only } {
     Scope { permitted: s.permitted, acls: s.acls, today: s.today, hidden: s.hidden, only: .Some(only) }
 }
 
-/// `a` is the record's list in the snapshot.
 @inline
 priv fn seen(s: Scope, r: RecNo, a: AclNo) -> Option<Seen> {
     if a == ABSENT { return .None }
@@ -59,34 +41,26 @@ priv fn seen(s: Scope, r: RecNo, a: AclNo) -> Option<Seen> {
     if s.hidden.contains(r) { .None } else { .Some(Seen { rec: r }) }
 }
 
-/// Whether the caller may know that the record exists. Result filters don't count here. A record of another shard
-/// is refused, so that two shards never both count it.
+/// Refuses a record of another shard, so that two shards never both count it.
 @inline
 pub fn Scope.node(s: Scope, r: RecNo) -> Option<Seen> { seen(s, r, s.acls.get_home(r)) }
 
-/// Whether a record that may be seen also passes the query's filters.
 @inline
 pub fn Scope.is_result(s: Scope, x: Seen) -> bool { if s.only is .Some(set) { set.contains(x.rec) } else { true } }
 
-/// A row in the tail, or a record looked up by number, as a result.
 @inline
 pub fn Scope.fresh(s: Scope, r: RecNo) -> Option<Seen> {
-    // The filters come first only because they are the cheapest to ask. Everything must allow the record.
     if s.only is .Some(set) { if !set.contains(r) { return .None } }
     s.node(r)
 }
 
-/// A row in a folded part, as a result. Rows that the tail replaced are out of date, and don't count.
 @inline
 pub fn Scope.folded(s: Scope, r: RecNo) -> Option<Seen> {
     if s.only is .Some(set) { if !set.contains(r) { return .None } }
     if s.acls.tail.contains(r) { .None } else { s.node(r) }
 }
 
-/// A step along a relation, from a node that may be seen. Gives the relation and the node it leads to. `acl` is the
-/// relation's access list as its entry has it. It only saves time: the relation's own record decides, so an entry
-/// that is out of date can't leak. `folded` says whether the entry is in a folded part. The relation may live on
-/// another shard, but the node may not.
+/// `acl` only saves time: the relation's own record decides, so an entry that is out of date can't leak.
 @inline
 pub fn Scope.step(s: Scope, rel: RecNo, acl: AclNo, to: RecNo, folded: bool) -> Option<(Seen, Seen)> {
     if s.permitted is .Some(p) { if !p.contains(acl) { return .None } }
@@ -96,11 +70,9 @@ pub fn Scope.step(s: Scope, rel: RecNo, acl: AclNo, to: RecNo, folded: bool) -> 
     .Some((x, y))
 }
 
-/// The parts of a scope, for lists and totals that work by access list. They decide nothing.
 pub fn Scope.permitted(s: Scope) -> Option<view AclSet> from { s } { s.permitted }
 pub fn Scope.acls(s: Scope) -> Acls from { s } { s.acls }
 pub fn Scope.hidden(s: Scope) -> view RecordSet from { s } { s.hidden }
 pub fn Scope.only(s: Scope) -> Option<view RecordSet> from { s } { s.only }
 
-/// What today's lists ask for, if this isn't the newest snapshot.
 pub fn Scope.today(s: Scope) -> Option<view Today> from { s } { s.today }

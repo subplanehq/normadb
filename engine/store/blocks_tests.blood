@@ -1,4 +1,3 @@
-/// Tests of the block cache, on simulated storage and disks.
 namespace norma.store
 
 priv const NS: str = "acme"
@@ -9,7 +8,6 @@ priv fn object_id(n: u64) -> norma.core.ObjectId {
 
 priv fn body_of(n: u64, len: u64) -> Vec<u8> { std.Vec.from_fn(len) { i => ((i * 7 + n * 13 + i / 256) % 256).to_u8() } }
 
-/// Uploads object `n` and returns its reference.
 priv fn upload(n: u64, len: u64) -> norma.core.ObjectRef needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
     let body: Vec<u8> = body_of(n, len)
     let id: norma.core.ObjectId = object_id(n)
@@ -22,7 +20,6 @@ priv fn cut(n: u64, len: u64, at: u64, size: u64) -> norma.core.Section {
     norma.core.Section { at, len: size, crc: std.hash.crc32(body[at..at + size]) }
 }
 
-/// Reads a section and says whether it holds the right bytes.
 priv fn read_right(r: norma.core.ObjectRef, at: u64, size: u64) -> bool needs { norma.core.Blocks } fails { norma.core.IndexError } {
     let got: Shared<Vec<u8>> = norma.core.Blocks.section(NS, r, cut(r.id.n, r.len, at, size))?
     let want: Vec<u8> = body_of(r.id.n, r.len)
@@ -77,7 +74,6 @@ test "blocks that don't match are refused and never kept" {
                     .Err(e) => { assert e is .Damaged(_) },
                 }
             }
-            // A section outside the object isn't even asked for.
             assert CacheInfo.now().fetches == 1
             let body: Vec<u8> = body_of(1, 5000)
             body[77] = body[77] ^ 4
@@ -85,7 +81,6 @@ test "blocks that don't match are refused and never kept" {
             assert (try whole_right(r)) is .Err(.Damaged(_))
             assert (try read_right(r, 0, 100)) is .Err(.Damaged(_))
             assert CacheInfo.now().ram_bytes == 0 && files_left()? == 0
-            // Once the bucket is right again, so is the answer.
             SimBucket.damage(r.id.key(NS), .Some(body_of(1, 5000)))
             assert whole_right(r)? && read_right(r, 0, 100)?
         }
@@ -102,7 +97,6 @@ test "what memory drops is read from disk" {
             assert u.fetches == 10 && u.disk_hits + u.ram_hits == 20 && u.disk_hits > 10
             assert u.ram_bytes <= 4000 && u.disk_bytes == 8000 && files_left()? == 10
         }
-        // Less disk than data: the files stay within the limit.
         provide { norma.core.Blocks.Live(with_disk(4000, 3000)) } {
             for _ in 0..3 { for r in refs { assert read_right(r, 100, 800)? } }
             assert CacheInfo.now().disk_bytes == 2400 && files_left()? == 3
@@ -130,7 +124,6 @@ test "memory keeps blocks that are read again, not the newest ones" {
 test "a damaged file is noticed and costs one fetch" {
     provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1) } {
         let r: norma.core.ObjectRef = upload(1, 1000)?
-        // Too little memory to keep anything.
         provide { norma.core.Blocks.Live(with_disk(100, 100_000)) } {
             assert read_right(r, 100, 800)?
             std.sys.Fs.write("/cache/block-1", body_of(2, 1000))?
@@ -151,12 +144,10 @@ test "forgotten objects leave memory and disk, and stay out for longer than a le
             for r in [a, b] { assert read_right(r, 0, 500)? && read_right(r, 500, 500)? && whole_right(r)? }
             norma.core.Blocks.forget(NS, [a.id])
             assert CacheInfo.now().ram_bytes == 2000 && CacheInfo.now().disk_bytes == 2000 && files_left()? == 1
-            // An older query still gets its answer, but leaves no trace.
             assert read_right(a, 0, 500)?
             norma.core.TimerControl.advance(norma.core.LEASE_NS)
             assert whole_right(a)?
             assert CacheInfo.now().ram_bytes == 2000 && files_left()? == 1
-            // The same ID in another namespace is another object.
             norma.core.Blocks.forget("other", [b.id])
             assert CacheInfo.now().ram_bytes == 2000
         }
@@ -172,11 +163,9 @@ test "a load that outlives the bar isn't kept" {
     c.forget("n", [object.id], 1, mut gone)
     let later: i64 = BARRED_NS + 2
     c.forget("n", [], later, mut gone)
-    // It began before the object was forgotten, and nothing remembers that any more.
     c.keep(object, block, data, 0, later)
     assert c.counts.ram_bytes == 0
     assert c.begin_write(object, block, 0, later, mut gone) is .None
-    // One that began afterwards is harmless.
     c.keep(object, block, data, later, later)
     assert c.counts.ram_bytes == 100
     data.release()
@@ -199,7 +188,6 @@ test "a restarted node deletes the old files before it answers" {
     }
 }
 
-/// Reads take 20 ms of real time, so that they overlap.
 priv layer SlowReads: norma.core.ObjectStore needs { norma.core.ObjectStore } {
     let never: std.sync.Semaphore = std.sync.Semaphore.new(0)
     fn get(key: str, range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
@@ -251,7 +239,6 @@ test "faults in the bucket and on the disk never give wrong bytes" (seed: u64) {
     }
 }
 
-/// A write that a test has started and not ended.
 priv struct OpenWrite { priv object: CacheObject, priv block: CacheBlock, priv file: u64 }
 
 test "the bookkeeping holds in any order of events" (seed: u64) {
@@ -259,7 +246,6 @@ test "the bookkeeping holds in any order of events" (seed: u64) {
     let c: Cache = Cache.new(1000, 2000)
     let now: i64 = 0
     let writes: Vec<OpenWrite> = []
-    // The files that exist, and each object's bar.
     let files: Set<u64> = Set.new()
     let bars: Map<CacheObject, i64> = Map.new()
     for _ in 0..600 {
@@ -275,7 +261,6 @@ test "the bookkeeping holds in any order of events" (seed: u64) {
             },
             3 | 4 | 5 => {
                 if c.begin_write(object, block, since, now, mut gone) is .Some(file) {
-                    // The write creates the file, whatever happens next.
                     writes.push(OpenWrite { object: object.clone(), block, file })
                 }
             },
@@ -305,7 +290,6 @@ test "the bookkeeping holds in any order of events" (seed: u64) {
         c.end_write(w.object, w.block, w.file, true, mut gone)
         for f in gone { let _ = files.remove(f) }
     }
-    // Every file that still exists belongs to an object, so nothing forgotten stays on disk.
     for f in files.items() { assert c.disk.values_view().any({ d => d.file == f }) }
     c.close()
 }

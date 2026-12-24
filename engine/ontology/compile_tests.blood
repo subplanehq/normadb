@@ -1,6 +1,5 @@
 namespace norma.ontology
 
-/// `example.toml` in short form, so that the tests need no files.
 priv const COMPANY: str = """
     format = 1
     name = "company"
@@ -46,12 +45,10 @@ priv fn company() -> Ontology fails { Invalid } {
     compile_source(COMPANY, Names {}, mut next)?
 }
 
-/// Counters as in a new root.
 priv fn fresh_counters() -> norma.core.Counters {
     norma.core.Counters { next_record: 0, next_cluster: 0, next_branch: 2, next_job: 1, next_acl: 1, next_type: 1, next_relation: 1, next_property: 1 }
 }
 
-/// The problems of a schema body, or "" if it is fine.
 priv fn problems(body: str) -> str {
     let next = fresh_counters()
     try {

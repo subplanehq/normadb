@@ -1,36 +1,20 @@
-/// Relation parts. Each relation gives two entries, one per direction. An entry is stored on the shard
-/// of the node it leads to, so that shard can check both permissions and one round trip per hop is enough.
-/// `RelationsOut` parts hold entries from source to destination, and `RelationsIn` parts the reverse.
-///
-/// A part is a run of pages and then a directory with the first key of every page. Entries are ordered by
-/// the node they start from and the relation type, then best first. A list may go on over several pages.
-/// All numbers are little-endian.
-///
-/// ```text
-/// page       u16 lists, u16 entries, u32 timed (0 or 1),
-///            lists   × (u64 start, u32 type, u32 first entry),
+/// Little-endian. Offsets count from the start of the payload. Entries are ordered by start node and relation type,
+/// then best first.
+/// page       u16 lists, u16 entries, u32 timed, lists × (u64 start, u32 type, u32 first entry),
 ///            entries × (u48 node, u48 relation, u32 acl, f32 score, u64 tie [, i64 from, i64 to])
 /// directory  u32 codec, u32 pages, u64 entries, pages × (u64 start, u32 type, u32 length, u64 offset, u32 crc)
-/// ```
-///
-/// Offsets count from the start of the payload. The block cache checks the CRC of pages and directory.
 namespace norma.graph
 
-/// When a relation holds: from `from`, up to but not including `to`, in microseconds since 1970.
 @derive(Copy, Eq, Hash, Show)
 pub struct Valid { pub from: i64, pub to: i64 }
 pub const ALWAYS: Valid = Valid { from: std.i64.MIN, to: std.i64.MAX }
 
-/// What a list belongs to. The derived order is the order in a part.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct Key { pub start: norma.core.RecNo, pub relation: norma.core.RelationNo }
 
-/// One direction of a relation. It belongs on the shard of `edge.node`.
 @derive(Copy, Eq, Show)
 pub struct Entry { pub key: Key, pub edge: norma.core.Edge, pub acl: norma.core.AclNo, pub valid: Valid }
 
-/// The entry of a relation's row for one direction. `None` for deletes and for other kinds of records.
-/// A relation without a confidence counts fully, and one outside 0 to 1 is moved to the nearest end.
 pub fn Entry.of(row: norma.core.Row, reverse: bool) -> Option<Entry> {
     let .Relation { no, source, destination } = row.type_no else { return .None }
     let .Some(record) = row.record else { return .None }
@@ -45,8 +29,7 @@ pub fn Entry.of(row: norma.core.Row, reverse: bool) -> Option<Entry> {
     })
 }
 
-/// Breaks ties between equal scores. It comes from the public ID, so reloading the same data into other
-/// record numbers gives the same order.
+/// From the public ID, so that ties don't depend on record numbers.
 pub fn tie_of(id: norma.core.PublicId) -> u64 { std.hash.xxh64(std.bytes.of_str(id.text()), 0) }
 
 priv const CODEC: u32 = 1
@@ -57,7 +40,6 @@ priv const TIMED: u64 = 44
 priv const DIR_HEAD: u64 = 16
 priv const DIR_PAGE: u64 = 28
 
-/// Entries per page. A page knows its own size, so this can change without a new format.
 pub type PageLen = u64 where self >= 1 && self <= 4096
 pub const PAGE_LEN: u64 = 1024
 
@@ -67,7 +49,6 @@ priv fn damaged(what: str) -> norma.core.Damaged { norma.core.Damaged { what: "r
 
 priv fn push_rec(mut out: std.bytes.Bytes, r: norma.core.RecNo) { out.push_u32_le((r.n & 0xffff_ffff).to_u32()); out.push_u16_le((r.n >> 32).to_u16()) }
 
-/// `to_u64` traps below zero.
 priv fn two_complement(x: i64) -> u64 { if x < 0 { ~(std.i64.unsigned_abs(x) - 1) } else { x.to_u64() } }
 
 priv fn push_page(mut out: std.bytes.Bytes, entries: [Entry]) {
@@ -92,7 +73,6 @@ priv fn push_page(mut out: std.bytes.Bytes, entries: [Entry]) {
     }
 }
 
-/// A part's payload, and where its directory is inside it. Takes entries in any order.
 pub fn encode(move entries: Vec<Entry>, per_page: PageLen) -> (Vec<u8>, norma.core.Section) {
     entries.sort_unstable_by { a, b => entry_order(a, b) }
     let out = std.bytes.Bytes.new()
@@ -116,7 +96,6 @@ pub fn encode(move entries: Vec<Entry>, per_page: PageLen) -> (Vec<u8>, norma.co
     (out.into_vec(), norma.core.Section { at, len: dir.len(), crc: std.hash.crc32(dir.view_of()) })
 }
 
-/// A part's directory, read in place, because copying one for every hop would cost more than the hop.
 @derive(Copy)
 pub struct Directory { priv bytes: view [u8], pub pages: u64, pub entries: u64 }
 
@@ -128,7 +107,6 @@ pub fn Directory.open(bytes: [u8]) -> Directory fails { norma.core.Damaged } {
     Directory { bytes, pages, entries: std.bytes.load_u64_le(bytes, 8) }
 }
 
-/// Start and type as plain numbers. A stored start may be over 48 bits, and then matches no key.
 @inline
 priv fn Directory.before(d: Directory, page: u64, key: Key, or_same: bool) -> bool {
     let at = DIR_HEAD + page * DIR_PAGE
@@ -137,7 +115,6 @@ priv fn Directory.before(d: Directory, page: u64, key: Key, or_same: bool) -> bo
     if start != key.start.n { start < key.start.n } else if relation != key.relation.n { relation < key.relation.n } else { or_same }
 }
 
-/// How many pages start before `key`, or at it if `or_same`.
 priv fn Directory.count(d: Directory, key: Key, or_same: bool) -> u64 {
     let lo: u64 = 0
     let hi = d.pages
@@ -148,13 +125,11 @@ priv fn Directory.count(d: Directory, key: Key, or_same: bool) -> u64 {
     lo
 }
 
-/// The pages that can hold `key`: from the last one that starts before it, to the last that starts at it.
 pub fn Directory.find(d: Directory, key: Key) -> (u64, u64) {
     let from = d.count(key, false)
     (if from > 0 { from - 1 } else { 0 }, d.count(key, true))
 }
 
-/// Where a page is in the payload. Offsets that no object can have are refused, so adding to them is safe.
 pub fn Directory.page(d: Directory, page: u64) -> norma.core.Section fails { norma.core.Damaged } {
     if page >= d.pages { fail damaged("no such page") }
     let at = DIR_HEAD + page * DIR_PAGE
@@ -163,7 +138,6 @@ pub fn Directory.page(d: Directory, page: u64) -> norma.core.Section fails { nor
     norma.core.Section { at: offset, len: std.bytes.load_u32_le(d.bytes, at + 12).to_u64(), crc: std.bytes.load_u32_le(d.bytes, at + 24) }
 }
 
-/// A page whose lengths were checked, so that no read of it can trap.
 @derive(Copy)
 pub struct Page { priv bytes: view [u8], pub lists: u64, pub entries: u64, priv timed: bool, priv body: u64 }
 
@@ -181,12 +155,10 @@ pub fn Page.open(bytes: [u8]) -> Page fails { norma.core.Damaged } {
 fn Page.start(p: Page, list: u64) -> u64 { std.bytes.load_u64_le(p.bytes, PAGE_HEAD + list * LIST) }
 @inline
 fn Page.relation_no(p: Page, list: u64) -> u32 { std.bytes.load_u32_le(p.bytes, PAGE_HEAD + list * LIST + 8) }
-/// First entry of a list. Never past the end of the page, whatever is stored.
 priv fn Page.first(p: Page, list: u64) -> u64 {
     if list >= p.lists { p.entries } else { std.num.min(p.entries, std.bytes.load_u32_le(p.bytes, PAGE_HEAD + list * LIST + 12).to_u64()) }
 }
 
-/// The range of `key`'s entries in this page. Empty if it has none.
 pub fn Page.find(p: Page, key: Key) -> (u64, u64) {
     let lo: u64 = 0
     let hi = p.lists
@@ -226,8 +198,6 @@ pub fn Page.edge(p: Page, i: u64) -> norma.core.Edge {
     norma.core.Edge { node: p.node(i), relation: p.relation(i), score: std.f32.from_bits(std.bytes.load_u32_le(p.bytes, at + 16)), tie: std.bytes.load_u64_le(p.bytes, at + 20) }
 }
 
-/// Every entry of a payload, in stored order. For merges of parts. It checks everything, also what queries
-/// take on trust because the builder wrote it and the checksum holds.
 pub fn decode_part(payload: [u8], directory: norma.core.Section) -> Vec<Entry> fails { norma.core.Damaged } {
     if directory.at > payload.len() || payload.len() - directory.at != directory.len { fail damaged("directory isn't at the end") }
     let raw = payload[directory.at..]

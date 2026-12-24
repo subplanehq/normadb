@@ -1,14 +1,11 @@
-/// Small random graphs for tests, and shards that answer from them by brute force.
 namespace norma.graph
 
 @derive(Copy, Eq, Hash)
 struct Rel { from: u64, to: u64, kind: u32, score: u8, tie: u32, id: u64, open: bool }
 
-/// What one caller could look at. `open` tells what the caller may see.
 @derive(Eq, Hash)
 struct World { nodes: Vec<bool>, rels: Vec<Rel> }
 
-/// How a test shard breaks the rules, to show that the tests notice.
 @derive(Copy, Eq, Show)
 enum Bug { None, CountsHidden, LimitsHidden, ShowsHiddenNodes, ShowsHiddenRelations, ConfirmsHiddenSeeds, StopsAtLimit, SharesBudget, StopsAtBudget }
 
@@ -28,23 +25,18 @@ fn World.draw(mut t: std.Tape, nodes: u64, rels: u64) -> World {
     w
 }
 
-/// The same world without anything the caller may not see.
 fn World.erased(w: World) -> World {
     World { nodes: w.nodes.clone(), rels: [r for r in w.rels if r.open && w.nodes[r.from] && w.nodes[r.to]] }
 }
 
-/// Every record number of a block lives on one shard, so nodes are spread over four blocks.
 fn node_of(n: u64) -> norma.core.RecNo { norma.core.RecNo.at((n % 4).to_u32(), n.to_u32()) }
 fn relation_of(id: u64) -> norma.core.RecNo { norma.core.RecNo.at((4 + id % 2).to_u32(), id.to_u32()) }
-/// The number of a node or relation in its world.
 fn plain(r: norma.core.RecNo) -> u64 { r.slot().to_u64() }
 fn home(block: u32, shards: u64) -> u64 { block.to_u64() * 7 % 5 % shards }
 fn step_of(kind: u32, reverse: bool) -> norma.core.Step { norma.core.Step { relation: norma.core.RelationNo { n: kind }, reverse } }
 
-/// Relations with the same `tie` get the same public ID, to see that equal hashes are no problem.
 fn Rel.id_of(r: Rel) -> norma.core.PublicId { norma.core.PublicId.of("~r", "k${r.tie}") }
 
-/// Hidden nodes stay in `nodes` after `erased`, so that node numbers keep their meaning. Nothing leads to them.
 fn World.reply(w: World, ask: norma.core.HopAsk, shard: u64, shards: u64, bug: Bug) -> norma.core.HopReply {
     let out = norma.core.HopReply { seen: [], counts: [], edges: [] }
     let spent: u64 = 0
@@ -114,7 +106,6 @@ fn text(r: norma.core.RecNo) -> str { let n: u64 = r.n; "$n" }
 
 priv fn via(v: Option<Via>) -> str { if v is .Some(x) { "${text(x.from)}-${text(x.relation)}" } else { "." } }
 
-/// Every graph answer as text, with exact bits of every score.
 fn World.answer(w: World, q: Question, shards: u64, bug: Bug) -> str {
     provide { Shards.Brute(w, shards, bug) } { q.answers() }
 }

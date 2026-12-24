@@ -1,4 +1,4 @@
-// The shapes of docs/api.md. Answers may have more fields and enum values than
+// The shapes of the HTTP API. Answers may have more fields and enum values than
 // these, so string types from the engine stay open where that can happen.
 
 export type Kind = "entity" | "passage" | "relation";
@@ -60,7 +60,7 @@ export interface Passage extends Common {
 export interface Relation extends Common {
   kind: "relation"; from: string; to: string; qualifier?: string;
 }
-/** `Record` in docs/api.md. TypeScript already uses that name. */
+/** Not `Record`, because TypeScript already uses that name. */
 export type NormaRecord = Entity | Passage | Relation;
 /** A record from an answer, which always has its ID. */
 export type Stored<T extends NormaRecord = NormaRecord> = T & { id: string };

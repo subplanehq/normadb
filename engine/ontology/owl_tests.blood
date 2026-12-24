@@ -10,7 +10,6 @@ priv const OWL_HEAD: str = """
 
 priv fn imported(body: str) -> Import fails { Invalid, RdfError } { import_owl(read_rdf("$OWL_HEAD$body", "")?, "test")? }
 
-/// Whether the report has a note about `about` and `rule` of this kind.
 priv fn told(r: Import, kind: NoteKind, about: str, rule: str) -> bool {
     for n in r.notes { if n.kind == kind && n.about.ends_with(about) && n.rule == rule { return true } }
     false
@@ -63,7 +62,6 @@ test "classes, properties, inverses and chains are converted" {
         from = "Agent"
         to = "Agent"
         """
-    // Domain and range don't mean the same, and the report says so.
     assert told(r, .MeansDifferent, "worksAt", "rdfs:domain")
     assert told(r, .MeansDifferent, "worksAt", "rdfs:range")
     assert told(r, .MeansDifferent, "badge", "rdfs:domain")
@@ -72,7 +70,6 @@ test "classes, properties, inverses and chains are converted" {
     assert told(r, .NotConverted, "colleagueOf", "owl:propertyChainAxiom")
     assert told(r, .Assumed, "colleagueOf", "rdfs:domain")
     assert told(r, .LeftOut, "", "owl:NamedIndividual")
-    // A record has one type, so nothing about the disjoint classes is lost.
     assert !told(r, .NotConverted, "Person", "owl:disjointWith")
     assert r.report().contains("OWL would conclude that the record is Person")
 }
@@ -97,7 +94,6 @@ test "class expressions that have no equivalent are reported" {
     assert told(r, .NotConverted, "F", "owl:Restriction")
     assert told(r, .NotConverted, "F", "owl:equivalentClass")
     assert told(r, .NotConverted, "H", "rdfs:subClassOf")
-    // Rules that the importer has never heard of.
     assert told(r, .NotConverted, "A", "owl:newRule")
     assert r.report().contains("swrl:Imp")
 }
@@ -153,7 +149,6 @@ test "files that import each other are read together" {
     assert r.schema.nodes[1].extends == ["R"]
 }
 
-/// A random graph of OWL terms, with nonsense among them.
 priv fn random_owl(mut t: std.Tape) -> str from {} {
     let things: [str; 12] = [":A", ":B", ":C", ":p", ":q", ":d", "_:x", "_:y", "_:z", "owl:Thing", "xsd:int", "rdfs:Literal"]
     let kinds: [str; 14] = ["owl:Class", "owl:Class", "owl:ObjectProperty", "owl:ObjectProperty", "owl:DatatypeProperty", "owl:TransitiveProperty",
@@ -177,7 +172,6 @@ priv fn random_owl(mut t: std.Tape) -> str from {} {
 test "any graph gives a schema that compiles, and no unknown rule is passed over" (seed: u64) {
     verify.property(seed: seed, trials: 400) { mut t =>
         let text = random_owl(mut t)
-        // `owl:strange` is no rule of OWL, so each one on a named thing must be in the report.
         let odd = t.pick(2) == 0
         if odd { text.push(":A owl:strange :unseen .\n") }
         try {

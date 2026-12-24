@@ -1,6 +1,4 @@
 #!/bin/sh
-# Checks both SDKs: types, style, tests, and that the packages build.
-# Needs Python 3.11 or newer and Node 22.18 or newer.
 set -eu
 cd "$(dirname "$0")/python"
 [ -d .venv ] || python3 -m venv .venv

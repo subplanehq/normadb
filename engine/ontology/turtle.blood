@@ -1,8 +1,5 @@
-/// Reads Turtle, and so N-Triples too, which is a part of Turtle.
-/// The grammar is https://www.w3.org/TR/turtle/#sec-grammar.
 namespace norma.ontology
 
-/// How deep `[ ]` and `( )` may nest.
 const MAX_NESTING: u64 = 200
 
 priv struct Turtle {
@@ -14,7 +11,6 @@ priv struct Turtle {
     depth: u64
 }
 
-/// Reads a Turtle document. `base` completes relative IRIs until the file sets its own.
 pub fn read_turtle(text: str, base: str) -> Graph fails { RdfError } {
     if text.len() > MAX_RDF_BYTES { fail RdfError { line: 1, column: 1, message: "the file is over $MAX_RDF_BYTES bytes" } }
     let bytes = std.bytes.Bytes.with_capacity(text.len())
@@ -30,7 +26,6 @@ pub fn read_turtle(text: str, base: str) -> Graph fails { RdfError } {
     graph
 }
 
-/// The line and column of a byte offset.
 priv fn place(text: [u8], at: u64) -> (u64, u64) {
     let line: u64 = 1
     let column: u64 = 1
@@ -48,7 +43,6 @@ priv fn wrong(p: Turtle, message: str) -> RdfError {
     RdfError { line, column, message: message.clone() }
 }
 
-/// The byte `ahead` of the cursor, or 0 at the end.
 priv fn peek(p: Turtle, ahead: u64) -> u8 {
     if p.at + ahead < p.text.len() { p.text.byte(p.at + ahead) } else { 0 }
 }
@@ -69,7 +63,6 @@ priv fn expect(mut p: Turtle, c: u8, what: str) fails { RdfError } {
     p.at += 1
 }
 
-/// Whether the bytes at the cursor are `word`, in any case, and then end.
 priv fn at_word(p: Turtle, word: str) -> bool {
     for i in 0..word.len() {
         let c: u8 = peek(p, i)
@@ -109,7 +102,6 @@ priv fn statement(mut p: Turtle) fails { RdfError } {
     let nested: bool = peek(p, 0) == '['
     let subject: TermId = subject_term(mut p)?
     blanks(mut p)
-    // `[ :p :o ] .` is a whole statement.
     if !(nested && peek(p, 0) == '.') { predicates(mut p, subject)? }
     expect(mut p, '.', "a full stop")?
 }
@@ -222,7 +214,6 @@ priv fn collection(mut p: Turtle) -> TermId fails { RdfError } {
     head
 }
 
-/// `<iri>` or `prefix:name`, completed.
 priv fn iri_term(mut p: Turtle) -> str from {} fails { RdfError } {
     if peek(p, 0) == '<' { return iri_ref(mut p)? }
     let start: u64 = p.at
@@ -251,7 +242,6 @@ priv fn iri_term(mut p: Turtle) -> str from {} fails { RdfError } {
     try { out.to_str()? } catch { Malformed { .. } => { fail wrong(p, "not valid UTF-8") } }
 }
 
-/// Whether the dots at the cursor are inside a name, and not the end of a statement.
 priv fn name_goes_on(p: Turtle) -> bool {
     let i: u64 = 1
     while peek(p, i) == '.' { i += 1 }
@@ -280,7 +270,6 @@ priv fn iri_ref(mut p: Turtle) -> str from {} fails { RdfError } {
     resolve_iri(p.base, raw)
 }
 
-/// One `\` sequence. IRIs allow only `\u` and `\U`.
 priv fn escape(mut p: Turtle, mut out: std.bytes.Bytes, in_text: bool) fails { RdfError } {
     let c: u8 = peek(p, 1)
     if c == 'u' || c == 'U' {
@@ -332,7 +321,6 @@ priv fn literal(mut p: Turtle) -> TermId fails { RdfError } {
             p.at += 1
         }
     }
-    // In a long text, quotes just before the closing three belong to the text.
     while long && peek(p, 3) == quote {
         out.push_byte(quote)
         p.at += 1
@@ -367,7 +355,6 @@ priv fn number(mut p: Turtle) -> TermId fails { RdfError } {
     if peek(p, 0) == '+' || peek(p, 0) == '-' { p.at += 1 }
     let kind: str = "integer"
     let count: u64 = digits(mut p)
-    // A full stop with no digit after it ends the statement, unless an exponent follows.
     if peek(p, 0) == '.' && ((peek(p, 1) >= '0' && peek(p, 1) <= '9') || (count > 0 && (peek(p, 1) == 'e' || peek(p, 1) == 'E'))) {
         kind = "decimal"
         p.at += 1

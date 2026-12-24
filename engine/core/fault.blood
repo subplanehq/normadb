@@ -1,4 +1,3 @@
-/// The one error that a client sees. Its codes are those of docs/api.md, section 14.
 namespace norma.core
 
 @derive(Copy, Eq, Show)
@@ -13,11 +12,9 @@ pub enum Code {
     PermissionsStale, Behind, OutcomeUnknown, DeadlineExceeded,
 }
 
-/// What a client should do next: give up, send the same bytes again, or first do what the code says.
 @derive(Copy, Eq, Show)
 pub enum Retry { No, Same, Changed }
 
-/// HTTP status, name on the wire and retry advice.
 pub fn Code.wire(c: Code) -> (u16, str, Retry) {
     match c {
         .BadJson => (400, "bad_json", .No),
@@ -71,7 +68,6 @@ pub fn Code.wire(c: Code) -> (u16, str, Retry) {
     }
 }
 
-/// A broken ontology rule. `rule` is one of the names in docs/api.md, section 6.
 @derive(Eq, Show)
 pub struct Violation {
     pub operation: Option<u32>
@@ -87,13 +83,11 @@ pub struct Fault {
     pub code: Code
     pub message: str
     pub field: str = ""
-    /// For `RuleViolation`, at most 100.
     pub violations: Vec<Violation>
 }
 
 pub fn Fault.of(code: Code, message: str) -> Fault { Fault { code, message: message.clone(), violations: [] } }
 
-/// Any failure of an index: storage, damaged bytes, or the query's deadline.
 @derive(Eq, Show)
 pub enum IndexError {
     Store(StoreError),
@@ -101,7 +95,6 @@ pub enum IndexError {
     TooLate,
 }
 
-/// What a query answers when an index fails. The details belong in the log.
 pub fn IndexError.fault(e: IndexError) -> Fault {
     match e {
         .Store(.Missing) | .Damaged(_) => Fault.of(.DamagedObject, "stored data is damaged"),

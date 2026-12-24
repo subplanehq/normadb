@@ -1,6 +1,5 @@
 namespace norma.ontology
 
-/// The triples as N-Triples lines, sorted, with nameless nodes shown as `_`.
 priv fn lines(g: Graph) -> Vec<str> {
     let out: Vec<str> = []
     for t in g.triples { out.push("${word(g, t.subject)} ${word(g, t.predicate)} ${word(g, t.object)}") }
