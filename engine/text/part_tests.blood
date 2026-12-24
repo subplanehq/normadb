@@ -1,16 +1,13 @@
 namespace norma.text
 
-/// Record numbers with gaps, over several blocks.
 pub fn rec_of(r: u64) -> norma.core.RecNo { norma.core.RecNo.of(r * 37 + 65000) }
 
-/// Records as lists of small term numbers, for comparing against plain loops.
 pub struct Corpus { pub docs: Vec<Vec<u8>>, pub acl: Vec<u32> }
 
 pub fn random_corpus(mut t: std.Tape, records: u64, words: u64) -> Corpus {
     let c = Corpus { docs: [], acl: [] }
     for _ in 0..1 + t.pick(records) {
         let d: Vec<u8> = []
-        // Some records have no text at all.
         if t.pick(8) != 0 { for _ in 0..1 + t.pick(40) { d.push(std.num.min(t.pick(words), t.pick(words)).to_u8()) } }
         c.docs.push(move d)
         c.acl.push(1 + t.pick(70).to_u32())

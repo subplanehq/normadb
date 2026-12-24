@@ -1,10 +1,7 @@
-/// Search over learned sparse vectors. It uses the search of the text parts, with other weights.
 namespace norma.text
 
-/// A query's dimensions, each once.
 pub struct SparsePlan { pub space: str, priv dims: Vec<(u32, f64)>, pub unit: f64 }
 
-/// Dimensions without a positive weight are left out.
 pub fn SparsePlan.of(q: norma.core.SparseVector) -> SparsePlan {
     let p = SparsePlan { space: q.space.clone(), dims: [], unit: 1.0 }
     let most: Vec<f64> = []
@@ -29,7 +26,6 @@ pub fn SparsePlan.wanted(p: SparsePlan, part: TextPart) -> Wanted from { part } 
     out
 }
 
-/// Scores the tail's rows, with the same rounded weights as in a part.
 pub fn SparsePlan.search_tail(p: SparsePlan, rows: [norma.core.Row], scope: norma.core.Scope, deadline: norma.core.Deadline, mut top: Top)
     needs { norma.core.Timer } fails { norma.core.IndexError }
 {

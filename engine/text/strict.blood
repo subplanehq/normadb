@@ -3,10 +3,8 @@
 /// of a count.
 namespace norma.text
 
-/// Counting is split over cores from this many postings on.
 priv const SPLIT_COUNTS: u64 = 200000
 
-/// Counts for one part. Those of several parts and shards are added up before scoring.
 @derive(Eq, Show)
 pub struct Counts { pub docs: u64, pub tokens: u64, pub df: Vec<u64> }
 
@@ -32,13 +30,11 @@ pub fn TextPart.gone(p: TextPart, scope: norma.core.Scope, masked: norma.core.Re
     out
 }
 
-/// Whether bit `i` is set. Bits past the end aren't.
 @inline pub fn has(words: [u64], i: u32) -> bool {
     let w = i.to_u64() >> 6
     w < words.len && (words[w] >> (i & 63)) & 1 == 1
 }
 
-/// How many of the term's records have a permitted ACL.
 @overflow(wrap)
 priv fn permitted_count(p: TextPart, t: Term, ok: [u64]) -> u64 {
     if t.acls.len > 0 { return sum_allowed(t.acls, ok) }
@@ -52,7 +48,6 @@ priv fn permitted_count(p: TextPart, t: Term, ok: [u64]) -> u64 {
     n
 }
 
-/// How many of the records in `recs`, which ascend, have the term.
 priv fn count_among(t: Term, recs: [u32]) -> u64 {
     let n: u64 = 0
     let at: u64 = 0
@@ -69,7 +64,6 @@ priv fn count_among(t: Term, recs: [u32]) -> u64 {
     n
 }
 
-/// Whether the row is up to date and its record may be seen.
 priv fn is_live(p: TextPart, scope: norma.core.Scope, masked: norma.core.RecordSet, r: u64) -> bool {
     let rec = norma.core.RecNo.of(p.rec(r))
     scope.node(rec) is .Some(_) && !scope.acls().tail().contains(rec) && !masked.contains(rec)

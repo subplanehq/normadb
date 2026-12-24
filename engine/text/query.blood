@@ -1,13 +1,9 @@
-/// A text query, cut into the terms that parts are asked for.
 namespace norma.text
 
-/// More terms than this are ignored: a query text has at most 8 KiB.
 priv const PLAN_TERMS: u64 = 4096
 
-/// The name of the passage text among the fields.
 pub const TEXT_FIELD: str = "text"
 
-/// Adds the start of a term's name. A word is a term of its own in every field.
 pub fn push_field(mut out: std.bytes.Bytes, field: [u8]) {
     if !std.slice.eq(field, TEXT_FIELD) { out.push_bytes(field) }
     out.push_byte(0)
@@ -18,9 +14,7 @@ pub fn push_field(mut out: std.bytes.Bytes, field: [u8]) {
 pub struct Plan {
     pub fields: Vec<(str, f64)>
     pub words: Vec<Vec<u8>>
-    /// Words that have to follow each other in one field.
     pub rows: Vec<Vec<u64>>
-    /// Words that have to occur in some field.
     pub must: Vec<u64>
 }
 
@@ -33,7 +27,6 @@ pub fn Plan.of(q: norma.core.TextQuery) -> Plan {
     let pieces = q.text.split("\"")
     let word = std.bytes.Bytes.new()
     for i in 0..pieces.len() {
-        // Every second piece is quoted, unless the last quote is missing.
         let quoted = i % 2 == 1 && i + 1 < pieces.len()
         let row: Vec<u64> = []
         let w = Words.of(pieces[i])
@@ -54,7 +47,6 @@ pub fn Plan.of(q: norma.core.TextQuery) -> Plan {
 
 pub fn Plan.len(p: Plan) -> u64 { p.fields.len() * p.words.len() }
 
-/// The name that term `i` has in parts.
 pub fn Plan.name(p: Plan, i: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     push_field(mut b, p.fields[i / p.words.len()].0)
@@ -62,14 +54,12 @@ pub fn Plan.name(p: Plan, i: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// All terms of the plan in one part. A term that the part doesn't have is empty.
 pub fn Plan.terms(p: Plan, part: TextPart) -> Vec<Term> from { part } {
     let out: Vec<Term> = []
     for i in 0..p.len() { out.push(match part.find(p.name(i)) { .Some(x) => part.term_at(x), .None => Term.none(part.codec) }) }
     out
 }
 
-/// How much each term adds. `counts` are those of the caller, over all parts, shards and the tail.
 pub fn Plan.weights(p: Plan, s: norma.core.Settings, counts: Counts) -> Vec<Weights> requires counts.df.len() == p.len() {
     let m = Bm25 { k1: s.bm25_k1, b: s.bm25_b }
     let st = FieldStats { docs: counts.docs, tokens: counts.tokens }
@@ -79,7 +69,6 @@ pub fn Plan.weights(p: Plan, s: norma.core.Settings, counts: Counts) -> Vec<Weig
     out
 }
 
-/// Steps per point of score.
 pub fn Plan.unit(p: Plan, s: norma.core.Settings, counts: Counts) -> f64 requires counts.df.len() == p.len() {
     let m = Bm25 { k1: s.bm25_k1, b: s.bm25_b }
     let st = FieldStats { docs: counts.docs, tokens: counts.tokens }
@@ -88,11 +77,8 @@ pub fn Plan.unit(p: Plan, s: norma.core.Settings, counts: Counts) -> f64 require
     score_unit(most)
 }
 
-/// What to search one part for, or `.None` if nothing in it can match. `spots` is the part's position
-/// section, and may be empty if the query has no phrase.
 pub fn Plan.wanted(p: Plan, part: TextPart, spots: [u8], weights: Vec<Weights>) -> Option<Wanted> from { part, spots } {
     let out = Wanted { terms: [], weights: [], groups: [], phrases: [], spots: [] }
-    // Where each term of the plan is in `out.terms`.
     let at: Vec<Option<u64>> = []
     for i in 0..p.len() {
         let place: Option<u64> = .None

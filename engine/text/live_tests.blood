@@ -52,7 +52,6 @@ fn some_row(mut t: std.Tape, rec: norma.core.RecNo, kind: u64) -> norma.core.Row
     norma.core.Row { rec, id, type_no: row_type, acl, record: .Some(move r) }
 }
 
-/// Every version of each record, oldest first, with the tier that it is in: `TIERS` means the tail.
 priv struct History { versions: Vec<Vec<(u64, norma.core.Row)>> }
 
 priv fn some_history(mut t: std.Tape) -> History {
@@ -73,7 +72,6 @@ priv fn some_history(mut t: std.Tape) -> History {
     h
 }
 
-/// One snapshot, stored in one way.
 priv struct Stored { objects: Vec<Vec<u8>>, view: norma.core.ShardView, column: norma.core.AclColumn, tail: norma.core.TailAcls }
 
 fn settings() -> norma.core.Settings {
@@ -101,7 +99,6 @@ priv fn Stored.add(mut s: Stored, b: norma.core.BuiltPart, dead: norma.core.Reco
     })
 }
 
-/// `seen` picks the records that exist at all. With `merged`, the first two tiers are one part.
 priv fn History.store(h: History, folded: bool, merged: bool, seen: norma.core.Row -> bool) -> Stored fails { norma.core.BuildError } {
     let view = norma.core.ShardView {
         namespace_name: "n", shard: norma.core.ShardNo { n: 0 }, seq: norma.core.Seq { n: 9 }, settings: settings(), parts: [], clusters: [], tail: [],
@@ -128,7 +125,6 @@ priv fn History.store(h: History, folded: bool, merged: bool, seen: norma.core.R
             }
             tiers[v[i].0].push(row.clone())
             s.column.set(row.rec, row.acl)
-            // Replaced by a later folded row.
             if i < newest && v[i + 1].0 < TIERS { let _ = dead[v[i].0].insert(row.rec) }
         }
     }
@@ -151,7 +147,6 @@ priv fn History.store(h: History, folded: bool, merged: bool, seen: norma.core.R
     s
 }
 
-/// All answers of one kind of question set.
 @derive(Eq, Show)
 priv struct Answers { words: Vec<norma.core.Hits>, stats: Vec<norma.core.WordStats>, sparse: norma.core.Hits, tokens: Vec<norma.core.Hit>, filters: Vec<Vec<norma.core.RecNo>> }
 
@@ -213,7 +208,6 @@ priv fn Stored.answer(s: Stored, q: Asked, mine: Option<view norma.core.AclSet>,
         out.tokens = norma.core.TextIndex.max_sim(s.view, q.tokens, all.hits, q.k, FAR)?
         for f in q.filters {
             let set = norma.core.TextIndex.filter(s.view, f, FAR)?
-            // Filters don't check permissions, so compare what the caller may see.
             let seen: Vec<norma.core.RecNo> = []
             for r in set.to_vec() { if scope.node(r) is .Some(_) { seen.push(r) } }
             out.filters.push(move seen)
@@ -233,7 +227,6 @@ test "answers don't depend on parts, merges, masks, the tail or hidden records" 
             let plain = h.store(false, false) { _ => true }?
             let folded = h.store(true, false) { _ => true }?
             let merged = h.store(true, true) { _ => true }?
-            // A world where nothing hidden was ever written.
             let clean = h.store(true, false) { r => mine.contains(r.acl) && !hidden.contains(r.rec) }?
             for _ in 0..3 {
                 let q = some_questions(mut t)

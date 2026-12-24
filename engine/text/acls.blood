@@ -12,7 +12,6 @@ namespace norma.text
 priv const WORDS: u64 = 64
 priv const RUN: u64 = 4096
 
-/// Appends the numbers of all ACLs, where `values[a]` belongs to ACL `a`.
 pub fn write_per_acl(values: [u64], mut out: std.bytes.Bytes) {
     let planes: Vec<u64> = []
     let from: u64 = 0
@@ -39,7 +38,6 @@ pub fn write_per_acl(values: [u64], mut out: std.bytes.Bytes) {
     }
 }
 
-/// The sum over the ACLs in `allowed`, a bit set by ACL number.
 @overflow(wrap)
 pub fn sum_allowed(stored: [u8], allowed: [u64]) -> u64 {
     let total: u64 = 0
@@ -62,7 +60,6 @@ pub fn sum_allowed(stored: [u8], allowed: [u64]) -> u64 {
     total
 }
 
-/// Whether `sum_allowed` can read these bytes.
 pub fn check_per_acl(stored: [u8]) -> bool {
     let at: u64 = 0
     while at < stored.len {
