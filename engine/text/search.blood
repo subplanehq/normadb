@@ -63,10 +63,10 @@ pub fn Top.sorted(t: Top) -> Vec<Found> {
     out
 }
 
-priv struct Cursor { at: u64, open: u64, block: Block, recs: [u32; 128] }
+priv struct Cursor { at: u64, open: u64, block: Block, recs: [u32; 256] }
 
 priv fn Cursor.new() -> Cursor {
-    Cursor { at: 0, open: std.u64.MAX, block: Block { base: 0, last: 0, at: 0, n: 0, form: .Bits, imps: 0 }, recs: [0; 128] }
+    Cursor { at: 0, open: std.u64.MAX, block: Block { base: 0, last: 0, at: 0, n: 0, form: .Bits, imps: 0 }, recs: [0; 256] }
 }
 
 @inline priv fn Cursor.load(mut c: Cursor, t: Term, i: u64) {
@@ -76,14 +76,13 @@ priv fn Cursor.new() -> Cursor {
     c.open = i
 }
 
+/// The number of the open block's records below `rec`.
 @inline priv fn Cursor.position(c: Cursor, rec: u32) -> u64 {
-    let lo: u64 = 0
-    let hi = c.block.n
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if c.recs[mid] < rec { lo = mid + 1 } else { hi = mid }
-    }
-    lo
+    let all = c.recs[0..BLOCK]
+    let least = std.simd.u32x8.splat(rec)
+    let n: u64 = 0
+    for i in 0..BLOCK / 8 { n += (std.simd.u32x8.load_slice(all, i * 8) < least).bitmask().popcount().to_u64() }
+    n
 }
 
 pub struct Wanted {
@@ -112,7 +111,7 @@ priv fn window_bounds(t: Term, w: Weights, windows: u64, range: Range, mut row: 
     out.from = i
     let end = range.to << SHIFT
     if t.df <= windows * 4 {
-        let recs: [u32; 128] = [0; 128]
+        let recs: [u32; 256] = [0; 256]
         let width = t.codec.width()
         while i < t.blocks() && t.first(i) < end {
             let b = t.block(i)
@@ -207,6 +206,22 @@ priv fn add_to(t: Term, w: Weights, from: u64, recs: [u32], mut scores: [u32]) {
                 if x & bit != 0 { scores[k] += w.of(t.impact(b.imps + (before + (x & (bit - 1)).popcount()) * width)) }
             },
             .Near => {
+                if b.n == BLOCK {
+                    let want = std.simd.u16x16.splat(d.to_u16())
+                    let low: u64 = 0
+                    let high: u64 = 0
+                    if d < 65536 {
+                        for j in 0..4 {
+                            low |= (std.simd.u16x16.load(t.data, b.at + j * 32) == want).bitmask().to_u64() << (j * 16)
+                            high |= (std.simd.u16x16.load(t.data, b.at + 128 + j * 32) == want).bitmask().to_u64() << (j * 16)
+                        }
+                    }
+                    if low | high != 0 {
+                        let j = if low != 0 { low.trailing_zeros() } else { 64 + high.trailing_zeros() }
+                        scores[k] += w.of(t.impact(b.imps + j * width))
+                    }
+                    continue
+                }
                 let lo: u64 = 0
                 let len = b.n
                 while len > 1 {
@@ -365,17 +380,16 @@ priv fn Look.window(l: Look, range: Range, w: u64, shared: std.sync.Atomic<u32>,
     let scores = s.scores.slice_mut(0, WINDOW)
     let least = std.simd.u32x8.splat(std.num.max(floor - std.num.min(s.rest[split], floor), 1) - 1)
     let n: u64 = 0
-    let i: u64 = 0
-    while i < WINDOW {
-        let hit = (std.simd.u32x8.load_slice(acc, i) > least).bitmask()
-        while hit != 0 {
-            let j = i + hit.trailing_zeros().to_u64()
-            hit &= hit - 1
+    for i in 0..WINDOW / 64 {
+        let hits: u64 = 0
+        for j in 0..8 { hits |= (std.simd.u32x8.load_slice(acc, i * 64 + j * 8) > least).bitmask().to_u64() << (j * 8) }
+        while hits != 0 {
+            let j = i * 64 + hits.trailing_zeros()
+            hits &= hits - 1
             recs[n & (WINDOW - 1)] = (from + j).to_u32()
-            scores[n & (WINDOW - 1)] = acc[j]
+            scores[n & (WINDOW - 1)] = acc[j & (WINDOW - 1)]
             n += 1
         }
-        i += 8
     }
     if l.permitted is .Some(ok) {
         let kept: u64 = 0
@@ -448,7 +462,7 @@ priv fn stands_in(q: Wanted, way: Vec<u64>, r: u64) -> bool {
 priv fn Term.positions(t: Term, spots: TermSpots, r: u64, mut out: Vec<u32>) {
     let i = t.seek(0, r)
     if i == t.blocks() || t.first(i) > r { return }
-    let recs: [u32; 128] = [0; 128]
+    let recs: [u32; 256] = [0; 256]
     let b = t.block(i)
     t.unpack(b, mut recs)
     let v = spots.block(i)

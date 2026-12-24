@@ -38,7 +38,7 @@ pub fn TextPart.gone(p: TextPart, scope: norma.core.Scope, masked: norma.core.Re
 @overflow(wrap)
 priv fn permitted_count(p: TextPart, t: Term, ok: [u64]) -> u64 {
     if t.acls.len > 0 { return sum_allowed(t.acls, ok) }
-    let recs: [u32; 128] = [0; 128]
+    let recs: [u32; 256] = [0; 256]
     let n: u64 = 0
     for i in 0..t.blocks() {
         let b = t.block(i)
@@ -52,7 +52,7 @@ priv fn count_among(t: Term, recs: [u32]) -> u64 {
     let n: u64 = 0
     let at: u64 = 0
     let open = std.u64.MAX
-    let buf: [u32; 128] = [0; 128]
+    let buf: [u32; 256] = [0; 256]
     let j: u64 = 0
     for r in recs {
         at = t.seek(at, r.to_u64())

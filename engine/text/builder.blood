@@ -146,7 +146,7 @@ priv fn merge_postings(kind: norma.core.PartKind, shard: norma.core.ShardNo, spa
     let docs: Vec<u32> = []
     let imps: Vec<u16> = []
     let places = Spots.new()
-    let buf: [u32; 128] = [0; 128]
+    let buf: [u32; 256] = [0; 256]
     loop {
         let next: Option<[u8]> = .None
         for i in 0..parts.len() {
