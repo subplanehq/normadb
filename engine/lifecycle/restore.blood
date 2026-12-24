@@ -1,14 +1,5 @@
-/// Bringing a namespace back from a copy of its root, after the root itself was damaged or lost
-/// (architecture, sections 7 and 16).
-///
-/// The data objects never change, so a copy whose objects all still exist is a complete namespace of
-/// an earlier time. What the lost root knew and the copy doesn't, the bucket says:
-/// - purges that had begun, from their marks. They start again, before anybody can read,
-/// - nodes that may hold confirmed `fast` writes, from the marks of open logs,
-/// - the highest epoch, from the names of all objects.
-///
-/// **Stop every node that writes this namespace first.** A writer that is still running could delete
-/// objects by the old root's lists.
+/// **Stop every node that writes this namespace first.** A running writer could delete objects by the
+/// old root's lists.
 namespace norma.lifecycle
 
 /// How far numbers jump, so that none that the lost root gave out is used for something else.
@@ -16,26 +7,19 @@ priv const JUMP_SEQ: u64 = 0x1_0000_0000
 priv const JUMP_EPOCH: u64 = 1_000_000
 priv const JUMP_RECORDS: u64 = 0x10_0000_0000
 priv const JUMP_SMALL: u32 = 0x100_0000
-/// The writer keeps 24 hourly and 7 daily copies.
 priv const BACKUPS_KEPT: u64 = 31
-/// More branch rows than this go to a page.
 priv const INLINE_BRANCHES: u64 = 64
 
-/// A copy of a root that the bucket holds.
 pub struct FoundBackup {
     pub object: norma.core.ObjectRef
     pub root: norma.core.Root
-    /// Whether everything that it reaches exists.
     pub whole: bool
 }
 
-/// What a look through the bucket found: copies of roots, oldest first, and the highest epoch.
 pub struct Survey { pub backups: Vec<FoundBackup>, pub epoch: u64 }
 
 priv enum Head { Backup(norma.core.ObjectId), Other }
 
-/// Finds all copies of the root without the root. Names don't tell them apart, so it reads the first
-/// bytes of every small object. It takes a while in a large namespace.
 pub fn survey(ns: str) -> Survey needs { norma.core.ObjectStore, std.tasks.Tasks } fails { norma.core.StoreError } {
     let present: Set<norma.core.ObjectId> = Set.new()
     let copies: Vec<norma.core.ObjectId> = []
@@ -60,7 +44,6 @@ pub fn survey(ns: str) -> Survey needs { norma.core.ObjectStore, std.tasks.Tasks
     let reacher = Reacher.new()
     for id in copies {
         let got = norma.core.ObjectStore.get(id.key(ns), .All)?
-        // A damaged copy is no copy.
         let read = try norma.core.decode_object<norma.core.Root>(.RootBackup, got.body)
         let .Ok(root) = read else { continue }
         epoch = std.num.max(epoch, root.epoch.n)
@@ -73,7 +56,6 @@ pub fn survey(ns: str) -> Survey needs { norma.core.ObjectStore, std.tasks.Tasks
     Survey { backups: out, epoch }
 }
 
-/// Whether everything that this root reaches exists and can be read as far as reaching needs it.
 priv fn is_whole(ns: str, r: norma.core.Root, present: Set<norma.core.ObjectId>, mut w: Reacher) -> bool needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
     let all = w.reach(ns, r) catch {
         norma.core.Damaged { .. } => return false,
@@ -91,7 +73,6 @@ priv fn look_at(ns: str, id: norma.core.ObjectId) -> Head needs { norma.core.Obj
     if norma.core.is_root_backup(head.body) { .Backup(id) } else { .Other }
 }
 
-/// Uploads for a namespace that has no writer. Names carry an epoch that no node ever had.
 pub layer Loose(epoch: norma.core.Epoch, nonce: norma.core.Id128): norma.core.WriterUploads needs { norma.core.ObjectStore } {
     let next: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
     fn put(ns: str, bytes: [u8]) -> norma.core.ObjectRef fails { norma.core.Fault } {
@@ -102,26 +83,18 @@ pub layer Loose(epoch: norma.core.Epoch, nonce: norma.core.Id128): norma.core.Wr
             .Err(_) => fail norma.core.Fault.of(.StorageUnavailable, "an upload didn't finish"),
         }
     }
-    // The next writer's clean-up finds what isn't used.
     fn drop(_ns: str, _objects: [norma.core.ObjectRef]) {}
     fn pending(_ns: str) -> Vec<norma.core.ObjectId> fails { norma.core.Fault } { [] }
 }
 
-/// What an operator should know after a restore.
 @derive(Eq, Show)
 pub struct Restored {
-    /// Every commit after this one is lost, except `fast` writes that a listed node still holds.
     pub from: norma.core.Seq
     pub seq: norma.core.Seq
-    /// Purges that the copy didn't know. They run again from the start.
     pub purges: Vec<norma.core.Id128>
     pub open_nodes: Vec<str>
 }
 
-/// The root that brings this copy back. Nothing is written but new pages.
-///
-/// `others` are the copies that the new root keeps. They stay restorable, because the marks of all
-/// unfinished purges stay too.
 pub fn revive(ns: str, copy: FoundBackup, others: [FoundBackup], marks: [PurgeMark], open: [str], epoch: norma.core.Epoch) -> norma.core.Root
     needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.WriterUploads, norma.core.Timer }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.Stale }
@@ -171,10 +144,8 @@ pub fn revive(ns: str, copy: FoundBackup, others: [FoundBackup], marks: [PurgeMa
     r.counters.next_type += JUMP_SMALL
     r.counters.next_relation += JUMP_SMALL
     r.counters.next_property += JUMP_SMALL
-    // The next scan finds all garbage again.
     r.condemned = []
     r.backups = kept_backups(copy, others)
-    // Back to pages, where the copy had them or the lists are long.
     let none: Vec<norma.core.ObjectRef> = []
     if copy.root.branches is .Pages(_) || r.branches.here().len() > INLINE_BRANCHES {
         let page = norma.core.WriterUploads.put(ns, norma.core.encode_object<Vec<norma.core.Branch>>(.Page, r.branches.here()))?
@@ -186,7 +157,6 @@ pub fn revive(ns: str, copy: FoundBackup, others: [FoundBackup], marks: [PurgeMa
     r
 }
 
-/// Whether every marked purge is in the root, and none is past its rewrite.
 priv fn runs_all(r: norma.core.Root, marks: [PurgeMark]) -> bool {
     for m in marks { if !(r.purges.any { p => p.no == m.no }) { return false } }
     !(r.purges.any { p => p.stage == .Waiting })
@@ -196,7 +166,6 @@ priv fn note_node(mut r: norma.core.Root, node: str, epoch: norma.core.Epoch) {
     if node != "" && !(r.open_logs.any { l => l.node == node }) { r.open_logs.push(norma.core.OpenLog { node: node.clone(), epoch }) }
 }
 
-/// The tail without these records, in stored batches too.
 priv fn without_rows(ns: str, tail: [norma.core.TailEntry], gone: Set<norma.core.RecNo>) -> Vec<norma.core.TailEntry>
     needs { norma.core.ObjectStore, norma.core.WriterUploads } fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
 {
@@ -230,10 +199,8 @@ priv fn kept_backups(copy: FoundBackup, others: [FoundBackup]) -> Vec<norma.core
     [out[i].clone() for i in skip..out.len()]
 }
 
-/// Replaces a damaged or missing root by the newest whole copy, or by the one of commit `from`.
-///
-/// A root that can still be read is replaced only if `even_if_readable`. After an unclear answer from
-/// the storage, call it again: it then finds a readable root if the first call worked.
+/// After an unclear answer from the storage, call it again: it then finds a readable root if the first
+/// call worked.
 pub fn restore(ns: str, from: Option<norma.core.Seq>, even_if_readable: bool) -> Restored
     needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.Timer, std.tasks.Tasks }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.Stale, norma.core.RootRefused }

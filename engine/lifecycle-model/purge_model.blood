@@ -1,9 +1,5 @@
-/// Two purges at once, with everything that can still hold a purged record: masked rows, root backups
-/// and restores, unfinished and late uploads, a versioned bucket, a replaced node's `fast` log,
-/// a disk declared destroyed, reader caches and late retries.
-///
-/// Records are the bits 1 and 2. An object is a slot with 2 bits of rows. Each commit is one step,
-/// because the combined model already covers commits with an unknown outcome.
+/// Records are the bits 1 and 2. An object is a slot with 2 bits of rows. In a job, `p` is the new data
+/// object and `q` the new backup copy, or 7.
 namespace norma.model.purge
 
 pub const SLOTS: u32 = 6
@@ -12,16 +8,13 @@ priv const NONE: u8 = 7
 @derive(Eq, Hash, Copy)
 pub enum Kind { None, Fold, Backup, Rewrite }
 
-/// `p` is the new data object and `q` the new backup copy, or 7.
 @derive(Eq, Hash, Copy)
 pub struct Job {
     pub kind: Kind
     pub p: u8
     pub q: u8
-    /// The object being rewritten.
     pub t: u8
     pub rows: u8
-    /// The backup's contents, for `q`.
     pub live: u16
     pub inl: u8
     pub up: bool
@@ -29,50 +22,38 @@ pub struct Job {
 
 @derive(Eq, Hash, Copy)
 pub struct State {
-    // The bucket.
     pub rows: u16
     pub stored: u8
-    /// Records in unfinished multipart uploads, and in old versions of deleted objects.
     pub parts: u8
     pub versions: u8
     pub versioned: bool
-    // The root.
     pub live: u16
     pub inl: u8
     pub cond: u8
     pub hidden: u8
     pub done: u8
-    /// Of `done`: reported as `complete (declared)`.
     pub declared: u8
     pub tomb: u8
-    /// `floor` has passed the purge of this record.
     pub floor: u8
-    /// The replaced node is listed as open.
     pub open: bool
     pub backup: bool
     pub bslot: u8
     pub blive: u16
     pub binl: u8
-    // The writer and what it left behind.
     pub job: Job
     pub mark: u8
     pub log: u8
     pub loose: bool
     pub lslot: u8
     pub lrows: u8
-    // The replaced node's disk. `away` until it returns.
     pub away: bool
     pub disk: u8
-    /// An operator's word that the disk is gone. A ghost once the root forgets it.
     pub sworn: bool
-    // One reader: its lease, the objects in its cache, and those condemned since it read the root.
     pub lease: bool
     pub cache: u8
     pub hold: u8
-    // Ghosts.
     pub born: u8
     pub want: u8
-    /// Records whose purge was asked for, and those reported complete. The root can forget both.
     pub asked: u8
     pub told: u8
 }
@@ -114,19 +95,14 @@ pub enum Act {
 @derive(Eq, Copy, Show)
 pub enum Bug {
     None
-    /// The purge looks at live rows only, and a deleted record's old row stays.
     ForgetsMaskedRows
     ForgetsBackups
     ForgetsParts
-    /// It checks that versioning is off, but not that old versions are gone.
     ForgetsOldVersions
-    /// A plain delete is taken for a deletion while versioning is on.
     IgnoresVersioning
     IgnoresLateUpload
     IgnoresOpenNode
-    /// `complete` is reported although a disk was only declared destroyed.
     HidesDeclaration
-    /// The disk that was declared destroyed comes back, and its log is accepted.
     TrustsDeclaredDisk
     TombIgnoresFloor
     CacheKeptAcrossLeases
@@ -148,9 +124,6 @@ pub fn bugs() -> Vec<(Bug, str, str)> {
     ]
 }
 
-/// The tombstone's own wait for open nodes isn't in the list: a purge completes only after every open
-/// node is gone, so leaving out the second check breaks nothing.
-///
 /// Flags: b backups and restores, u late and unfinished uploads, v versioned bucket, n replaced node
 /// with a `fast` log, r reader with a cache.
 @derive(Copy)
@@ -181,7 +154,6 @@ priv fn drop_rows(x: u16, rows: u8) -> u16 {
     for p in 0u32..SLOTS { r = put(r, p, at(r, p) & ~rows) }
     r
 }
-/// The rows, live or not, in a set of stored objects.
 priv fn held(s: State, set: u8) -> u8 {
     let r: u8 = 0
     for p in 0u32..SLOTS { if (set & sb(p)) != 0 { r |= at(s.rows, p) } }
@@ -209,7 +181,6 @@ priv fn cancel(m: Purges, s: State) -> Option<State> {
     .Some(n)
 }
 
-/// The lowest reachable object that still holds a hidden record.
 priv fn target(m: Purges, s: State) -> Option<u32> {
     let set = if m.bug is .ForgetsBackups { slots_in(s.live) } else { reach(s) }
     for p in 0u32..SLOTS { if (set & sb(p)) != 0 && (at(s.rows, p) & s.hidden) != 0 { return .Some(p) } }
@@ -218,7 +189,6 @@ priv fn target(m: Purges, s: State) -> Option<u32> {
 
 priv fn put_object(s: State, p: u8, rows: u8) -> State { State { rows: put(s.rows, p.to_u32(), rows), stored: s.stored | sb8(p), ..s } }
 
-/// Everything that stops a purge from being reported complete, apart from an open node.
 priv fn blocked(m: Purges, s: State, r: u8) -> bool {
     let stored = if m.bug is .ForgetsMaskedRows { rows_in(s.live) | rows_in(s.blive) } else if m.bug is .ForgetsBackups { held(s, slots_in(s.live)) } else { held(s, s.stored) }
     if (stored & r) != 0 { return true }
@@ -231,7 +201,6 @@ priv fn blocked(m: Purges, s: State, r: u8) -> bool {
     s.lease && (held_cache(s) & r) != 0
 }
 
-/// Records in the reader's cache. Names are never reused, so a deleted object's rows are still known.
 priv fn held_cache(s: State) -> u8 {
     let r: u8 = 0
     for p in 0u32..SLOTS { if (s.cache & sb(p)) != 0 { r |= at(s.rows, p) } }
@@ -293,7 +262,6 @@ priv fn act(m: Purges, s: State, a: Act) -> Option<State> {
             .Some(n)
         },
         .DropBackup => .Some(State { backup: false, bslot: NONE, blive: 0, binl: 0, ..s }),
-        // The root was damaged. An operator restores the copy, and the purge and node markers in the bucket are applied to it.
         .Restore => {
             let .Some(n) = cancel(m, s) else { return .None }
             let gone: u8 = if m.bug is .RestoreForgetsPurge { 0 } else { s.hidden | s.done }
@@ -329,7 +297,6 @@ priv fn act(m: Purges, s: State, a: Act) -> Option<State> {
         .AbortParts => .Some(State { parts: 0, ..s }),
         .TurnOnVersions => .Some(State { versioned: true, ..s }),
         .DeleteVersions => .Some(State { versioned: false, versions: if m.bug is .ForgetsOldVersions { s.versions } else { 0 }, ..s }),
-        // A returning node offers its log only if the root still lists it as open.
         .Return => {
             let offer: u8 = if s.open || m.bug is .TrustsDeclaredDisk { s.disk & ~s.tomb & ~s.hidden } else { 0 }
             let fresh = offer & ~(s.inl | rows_in(s.live));
@@ -358,10 +325,8 @@ priv fn dead(m: Purges, s: State) -> u8 {
     s.stored & ~keep & ~s.cond
 }
 
-/// Whether what the finished backup copy reaches can still be reached, so recording it adds no lost object.
 priv fn still_whole(s: State) -> bool { (slots_in(s.job.live) & ~reach(s)) == 0 }
 
-/// Renumbers slots in a fixed order, and forgets the rows of objects that are nowhere any more.
 priv fn tidy(n: State) -> State {
     let s = n
     let known = s.stored | s.cache
@@ -426,7 +391,6 @@ impl verify.Model<State, Act> for Purges {
             if (s.want & r) != 0 { out.push(.Erase { r }) }
             if (s.born & r) != 0 && ((s.hidden | s.done) & r) == 0 { out.push(.Purge { r }) }
             if (s.hidden & r) != 0 && !blocked(m, s, r) && (!s.open || m.bug is .IgnoresOpenNode) { out.push(.Done { r }) }
-            // The tombstone goes once no write from before the purge can come any more.
             if (s.done & s.tomb & r) != 0 && ((s.floor & r) != 0 || m.bug is .TombIgnoresFloor) && (!s.open || m.bug is .IgnoresOpenNode) { out.push(.DropTomb { r }) }
             if (s.asked & r) != 0 && (s.tomb & r) == 0 && (s.floor & r) == 0 && (s.inl & r) == 0 { out.push(.StaleWrite { r }) }
         }

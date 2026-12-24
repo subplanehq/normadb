@@ -1,7 +1,5 @@
-/// This area's commands, for the `Commands` layer that `norma.app` puts together.
 namespace norma.lifecycle
 
-/// The plan for one of this package's commands. `None` for a command of another area.
 pub fn plan(ns: str, root: norma.core.Root, c: norma.core.CommandRequest) -> Option<norma.core.Plan>
     needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.WriterUploads, norma.core.Timer } fails { norma.core.Fault }
     requires root.is_loaded()
