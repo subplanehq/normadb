@@ -1,4 +1,3 @@
-/// Access list names, as the current table has them.
 namespace norma.writer
 
 priv fn acl_names(ns: str, table: Option<norma.core.ObjectRef>) -> norma.permissions.AclTable needs { norma.core.ObjectStore } fails { norma.core.Fault } {

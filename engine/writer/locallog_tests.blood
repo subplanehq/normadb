@@ -29,7 +29,6 @@ test "nothing to recover from a missing or empty folder" {
     }
 }
 
-/// Random appends, settling and rewrites with failing writes, then a power cut.
 test "a power cut never loses a synced request" (seed: u64) {
     let tape = std.tape.fresh(seed)
     provide { std.sim.SimDisk } {

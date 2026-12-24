@@ -1,17 +1,13 @@
-/// Which root backups to keep: the newest of each of the last 24 hours and of the last 7 days.
-/// Backups replace bucket versioning as the protection against a damaged root.
 namespace norma.writer
 
 const HOUR: u64 = 3_600
 const DAY: u64 = 86_400
 
-/// Whether a new hour has begun since the newest backup. Times are Unix seconds.
 pub fn backup_due(taken: Vec<u64>, now: u64) -> bool {
     for at in taken { if at / HOUR >= now / HOUR { return false } }
     true
 }
 
-/// The positions in `taken` to keep. The newest backup always stays, however old it is.
 pub fn backups_to_keep(taken: Vec<u64>, now: u64) -> Vec<u64>
     ensures { kept => kept.len() <= HOURLY_BACKUPS + DAILY_BACKUPS && (kept.len() > 0 || taken.len() == 0) } {
     let order = [i for i in 0..taken.len()]

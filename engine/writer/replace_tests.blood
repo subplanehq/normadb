@@ -1,8 +1,5 @@
-/// Every short run of network faults against the real commit code, with and without a rival writer.
 namespace norma.writer
 
-/// Gives the first three calls the fates `a`, `b` and `c`, and lets a second writer take over just before call
-/// number `rival_at`. The rival's own calls meet no faults.
 layer norma.core.ObjectStore.Staged(a: norma.store.Fate, b: norma.store.Fate, c: norma.store.Fate, rival_at: u64): norma.core.ObjectStore needs { norma.core.ObjectStore, norma.store.SimBucket } {
     let calls: Shared<Atomic<u64>> = Shared.new_atomic<u64>(0)
     fn put(key: str, body: [u8], cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
@@ -30,7 +27,6 @@ priv fn before_call(call: u64, fates: Vec<norma.store.Fate>, rival_at: u64) need
     norma.store.SimBucket.plan([if call < fates.len() { fates[call] } else { .Fine }])
 }
 
-/// Runs one commit under these faults, and says what is wrong with what its writer concluded.
 priv fn commit_under(fates: Vec<norma.store.Fate>, rival_at: u64, create: bool) -> Option<str>
     needs { norma.store.SimBucket, norma.core.ObjectStore, norma.core.Timer } {
     {
@@ -76,7 +72,6 @@ test "an object upload is known to be there after any single fault" {
     }
 }
 
-/// A bucket that ignores `If-Match` lets a replaced writer win. The same test must notice.
 test "the check catches storage that ignores conditions" {
     provide { norma.store.SimBucket.Memory(norma.store.SimConfig { flaw: .IgnoresMatch }), norma.core.Timer.Sim(1), norma.store.Sim(1) } {
         let old = norma.core.ObjectStore.put("root", b"old", .Absent)?
